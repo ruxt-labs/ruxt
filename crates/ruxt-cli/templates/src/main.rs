@@ -1,7 +1,7 @@
 use std::{io::Write, net::SocketAddr, path::PathBuf};
 
 use anyhow::Context;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, error::ErrorKind};
 use ruxt::axum;
 use tracing_subscriber::EnvFilter;
 
@@ -19,7 +19,7 @@ struct Args {
         default_value = "127.0.0.1:3000",
         global = true
     )]
-    bind: SocketAddr,
+    bind: String,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -58,9 +58,17 @@ async fn main() -> anyhow::Result<()> {
     };
     match args.command.unwrap_or(Command::Serve) {
         Command::Serve => {
-            let listener = tokio::net::TcpListener::bind(args.bind)
+            let address = args.bind.parse::<SocketAddr>().unwrap_or_else(|error| {
+                Args::command()
+                    .error(
+                        ErrorKind::ValueValidation,
+                        format!("invalid HTTP bind address {:?}: {error}", args.bind),
+                    )
+                    .exit()
+            });
+            let listener = tokio::net::TcpListener::bind(address)
                 .await
-                .with_context(|| format!("binding HTTP server to {}", args.bind))?;
+                .with_context(|| format!("binding HTTP server to {address}"))?;
             let database = connect().await?;
             ruxt_db::migrate(&database, &MIGRATOR).await?;
             tracing::info!(address = %listener.local_addr()?, "listening");

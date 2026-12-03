@@ -2,10 +2,10 @@
 
 Install Rust with rustup and set up a linker for your platform. Building an application with SQLite also uses a C toolchain. On Windows, the `x86_64-pc-windows-msvc` target requires the MSVC build tools. [Install Rust](https://www.rust-lang.org/tools/install) · [Rust 1.100.1 platform support](https://doc.rust-lang.org/1.100.1/rustc/platform-support.html)
 
-Clone the repository and check that Cargo can run the generator.
+Clone the `release/0.1.1` branch and check that Cargo can run the generator. The checkout contains the CLI, its starter template, and the libraries that generated applications use through Cargo path dependencies. [Ruxt 0.1.1 source branch](https://github.com/ruxt-labs/ruxt/tree/release/0.1.1)
 
 ```text
-git clone https://github.com/ruxt-labs/ruxt.git
+git clone --branch release/0.1.1 https://github.com/ruxt-labs/ruxt.git
 cd ruxt
 rustc --version
 cargo run --locked -p ruxt-cli -- --version

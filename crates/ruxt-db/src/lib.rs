@@ -8,6 +8,7 @@
 //! Cargo rebuilds it when new migration files are added.
 
 use std::collections::BTreeMap;
+use std::ops::Bound::{Excluded, Unbounded};
 use std::path::Path;
 use std::time::Duration;
 
@@ -15,14 +16,17 @@ pub use sqlx::SqlitePool;
 pub use sqlx::migrate;
 pub use sqlx::migrate::{MigrateError, Migrator};
 
-use sqlx::migrate::{Migrate, Migration};
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::migrate::{AppliedMigration, Migrate, Migration};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqlitePoolOptions};
+use tokio::time::{Instant, sleep, timeout_at};
 
 // SQLite 3.54.0 is the first bundled release patched for RUSTSEC-2026-0459.
 const _: () = assert!(libsqlite3_sys::SQLITE_VERSION_NUMBER >= 3_054_000);
 
 /// SQLite file used by a generated application unless configured otherwise.
 pub const DEFAULT_DATABASE_URL: &str = "sqlite://ruxt.db";
+
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Open a SQLite pool using a SQLx URL such as `sqlite://ruxt.db` or
 /// `sqlite::memory:`. A writable file is created by default. Explicit `mode=rw`
@@ -31,6 +35,8 @@ pub const DEFAULT_DATABASE_URL: &str = "sqlite://ruxt.db";
 /// Writable file databases use WAL. Each connection enforces foreign keys and
 /// waits up to five seconds for conflicting locks. In-memory databases use one
 /// connection without idle or lifetime expiration so their data stays alive.
+/// With Tokio, a busy error during writable file initialization is retried
+/// within the same five-second window.
 pub async fn connect(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
     let url = database_url.strip_prefix("sqlite:").ok_or_else(|| {
         sqlx::Error::Configuration("expected a SQLite URL beginning with 'sqlite:'".into())
@@ -38,7 +44,7 @@ pub async fn connect(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
     let mut options = database_url
         .parse::<SqliteConnectOptions>()?
         .foreign_keys(true)
-        .busy_timeout(Duration::from_secs(5));
+        .busy_timeout(BUSY_TIMEOUT);
 
     let url = url.trim_prefix("//");
     let (filename, parameters) = url.split_once('?').unwrap_or((url, ""));
@@ -72,25 +78,106 @@ pub async fn connect(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
             .await;
     }
 
-    if !read_only && !immutable {
-        options = options.journal_mode(SqliteJournalMode::Wal);
-        if !explicit_mode {
-            options = options.create_if_missing(true);
-        }
+    let pool_options = pool_options.max_connections(5);
+    if read_only || immutable {
+        return pool_options.connect_with(options).await;
     }
-    pool_options.max_connections(5).connect_with(options).await
+    options = options.journal_mode(SqliteJournalMode::Wal);
+    if !explicit_mode {
+        options = options.create_if_missing(true);
+    }
+
+    connect_writable_file(pool_options, options).await
+}
+
+async fn connect_writable_file(
+    pool_options: SqlitePoolOptions,
+    options: SqliteConnectOptions,
+) -> Result<SqlitePool, sqlx::Error> {
+    let deadline = Instant::now() + BUSY_TIMEOUT;
+    let mut result = pool_options.clone().connect_with(options.clone()).await;
+    let mut backoff = Duration::from_millis(5);
+
+    while let Err(error) = &result {
+        // SQLx reports extended SQLite codes. The low byte is the primary
+        // code, which distinguishes BUSY from LOCKED and other errors.
+        let primary_code = error
+            .as_database_error()
+            .and_then(|error| error.code())
+            .and_then(|code| code.parse::<i32>().ok())
+            .map(|code| code & 0xff);
+        // SQLx can use another executor when downstream features enable one.
+        if primary_code != Some(libsqlite3_sys::SQLITE_BUSY)
+            || Instant::now() + backoff >= deadline
+            || tokio::runtime::Handle::try_current().is_err()
+        {
+            break;
+        }
+
+        sleep(backoff).await;
+        if Instant::now() >= deadline {
+            break;
+        }
+        let Ok(next) =
+            timeout_at(deadline, pool_options.clone().connect_with(options.clone())).await
+        else {
+            break;
+        };
+        result = next;
+        backoff = (backoff * 2).min(Duration::from_millis(100));
+    }
+
+    result
 }
 
 /// Apply pending SQLx migrations in a single SQLite write transaction.
 ///
+/// Pending versions must be newer than the latest applied migration.
 /// Use positive version numbers and paired `*.up.sql` and `*.down.sql` files
 /// for reversible migrations. Leave transaction control to Ruxt and SQLx.
 pub async fn migrate(pool: &SqlitePool, migrator: &Migrator) -> Result<(), MigrateError> {
-    migration_index(migrator)?;
+    let files_by_version = migration_index(migrator)?;
     // Take the write lock before reading migration history. SQLite does not
     // implement SQLx's advisory migration lock.
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
-    migrator.run(&mut *transaction).await?;
+    for schema in migrator.create_schemas.iter() {
+        transaction.create_schema_if_not_exists(schema).await?;
+    }
+
+    let table = &migrator.table_name;
+    let applied = read_applied_migrations(&mut transaction, table).await?;
+    // SQLx reports missing history before checking checksums.
+    let mut checksum_mismatch = None;
+    for recorded in &applied {
+        let version = recorded.version;
+        if let Some(files) = files_by_version.get(&version) {
+            if files.up.is_some_and(|up| up.checksum != recorded.checksum) {
+                checksum_mismatch.get_or_insert(version);
+            }
+        } else if !migrator.ignore_missing {
+            return Err(MigrateError::VersionMissing(version));
+        }
+    }
+    if let Some(version) = checksum_mismatch {
+        return Err(MigrateError::VersionMismatch(version));
+    }
+
+    let latest = applied.last().map_or(0, |migration| migration.version);
+    for (&version, _) in files_by_version.range(..latest) {
+        if applied
+            .binary_search_by_key(&version, |migration| migration.version)
+            .is_err()
+        {
+            return Err(MigrateError::VersionTooOld(version, latest));
+        }
+    }
+
+    for (_, files) in files_by_version.range((Excluded(latest), Unbounded)) {
+        let migration = files.up.expect("migration index guarantees an up script");
+        transaction
+            .apply(table, &within_transaction(migration))
+            .await?;
+    }
     transaction.commit().await?;
     Ok(())
 }
@@ -113,12 +200,7 @@ pub async fn rollback(
 
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     let table = &migrator.table_name;
-    transaction.ensure_migrations_table(table).await?;
-    if let Some(version) = transaction.dirty_version(table).await? {
-        return Err(MigrateError::Dirty(version));
-    }
-
-    let applied = transaction.list_applied_migrations(table).await?;
+    let applied = read_applied_migrations(&mut transaction, table).await?;
     if target_version != 0
         && !applied
             .iter()
@@ -135,7 +217,7 @@ pub async fn rollback(
     for recorded in applied.iter().rev() {
         let version = recorded.version;
         let Some(files) = files_by_version.get(&version) else {
-            // Preserve SQLx's opt-in for missing history that will stay applied.
+            // Missing history can only be ignored if it will stay applied.
             if migrator.ignore_missing && version <= target_version {
                 continue;
             }
@@ -153,16 +235,32 @@ pub async fn rollback(
     }
 
     for migration in undo {
-        // The enclosing transaction already covers the script and its history
-        // update. Tell SQLx's revert to skip its nested savepoint.
-        let migration = Migration {
-            no_tx: true,
-            ..migration.clone()
-        };
-        transaction.revert(table, &migration).await?;
+        transaction
+            .revert(table, &within_transaction(migration))
+            .await?;
     }
     transaction.commit().await?;
     Ok(())
+}
+
+async fn read_applied_migrations(
+    connection: &mut SqliteConnection,
+    table: &str,
+) -> Result<Vec<AppliedMigration>, MigrateError> {
+    connection.ensure_migrations_table(table).await?;
+    if let Some(version) = connection.dirty_version(table).await? {
+        return Err(MigrateError::Dirty(version));
+    }
+    connection.list_applied_migrations(table).await
+}
+
+fn within_transaction(migration: &Migration) -> Migration {
+    // The enclosing transaction covers the script and its history update.
+    // Skip SQLx's nested savepoint.
+    Migration {
+        no_tx: true,
+        ..migration.clone()
+    }
 }
 
 #[derive(Default)]

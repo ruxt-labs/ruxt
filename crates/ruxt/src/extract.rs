@@ -12,7 +12,7 @@ use aide::{
 use axum::{
     body::{Body, Bytes},
     extract::{FromRequest, FromRequestParts, Request},
-    http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
+    http::{HeaderMap, HeaderValue, StatusCode, Uri, header, request::Parts},
     response::{IntoResponse, Response},
 };
 use jsonschema::{ValidationError, Validator, error::ValidationErrorKind};
@@ -269,16 +269,51 @@ where
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        let axum::extract::Query(input) =
-            axum::extract::Query::<T>::from_request_parts(parts, state)
-                .await
-                .map_err(|_| invalid_parameter(InputLocation::Query))?;
-        let value = serde_json::to_value(&input).map_err(ApiError::internal)?;
+        // Use the existing decoder for scalar fields, maps, and raw pairs.
+        let query = axum::extract::Query::<T>::from_request_parts(parts, state).await;
+        let (input, form_fallback) = match query {
+            Ok(axum::extract::Query(input)) => (input, false),
+            Err(_) => {
+                let query = parts.uri.query().unwrap_or_default();
+                let input = serde_html_form::from_str(query)
+                    .map_err(|_| invalid_parameter(InputLocation::Query))?;
+                (input, true)
+            }
+        };
+        let value = serde_json::to_value(&input).map_err(|error| {
+            if form_fallback {
+                invalid_parameter(InputLocation::Query)
+            } else {
+                ApiError::internal(error)
+            }
+        })?;
+        let raw_parameters = if form_fallback {
+            // Limit the fallback to supplied arrays and preserve scalar decoding errors.
+            let raw = query_pairs(&parts.uri)?;
+            let mut supplied_array = false;
+            for (name, supplied) in &raw {
+                match value.get(name) {
+                    Some(Value::Array(_)) => supplied_array = true,
+                    Some(Value::Null) if supplied.is_empty() => {
+                        return Err(invalid_parameter(InputLocation::Query));
+                    }
+                    _ => {}
+                }
+            }
+            if !supplied_array {
+                return Err(invalid_parameter(InputLocation::Query));
+            }
+            Some(raw)
+        } else {
+            None
+        };
+
         let unverified = validate::<T>(&value, InputLocation::Query)?;
         if !unverified.is_empty() {
-            let axum::extract::Query(raw) =
-                axum::extract::Query::<Vec<(String, String)>>::try_from_uri(&parts.uri)
-                    .map_err(ApiError::internal)?;
+            let raw = match raw_parameters {
+                Some(raw) => raw,
+                None => query_pairs(&parts.uri)?,
+            };
             reject_unverified(
                 &unverified,
                 raw.iter().map(|(name, _)| name.as_str()),
@@ -287,6 +322,12 @@ where
         }
         Ok(Self(input))
     }
+}
+
+fn query_pairs(uri: &Uri) -> Result<Vec<(String, String)>, ApiError> {
+    let axum::extract::Query(raw) =
+        axum::extract::Query::try_from_uri(uri).map_err(ApiError::internal)?;
+    Ok(raw)
 }
 
 impl<T: JsonSchema> OperationInput for Query<T> {

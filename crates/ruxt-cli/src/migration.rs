@@ -62,13 +62,25 @@ fn next_version(directory: &Path) -> Result<i64> {
     let entries = fs::read_dir(directory)
         .with_context(|| format!("could not read migrations in {}", directory.display()))?;
     for entry in entries {
-        let path = entry
-            .with_context(|| format!("could not read an entry in {}", directory.display()))?
-            .path();
-        if path.extension().is_some_and(|extension| extension == "sql")
-            && let Some(file_name) = path.file_name().and_then(|name| name.to_str())
-            && let Some((version, _)) = file_name.split_once('_')
-            && let Ok(version) = version.parse::<i64>()
+        let entry =
+            entry.with_context(|| format!("could not read an entry in {}", directory.display()))?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Some((version, description)) = name.split_once('_') else {
+            continue;
+        };
+        if !description.ends_with(".sql") {
+            continue;
+        }
+        let Ok(version) = version.parse::<i64>() else {
+            continue;
+        };
+
+        // Match SQLx's discovery of regular files, including symlinks to files.
+        let path = entry.path();
+        if fs::metadata(&path)
+            .with_context(|| format!("could not read metadata for {}", path.display()))?
+            .is_file()
         {
             latest = latest.max(version);
         }

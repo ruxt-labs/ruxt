@@ -28,6 +28,44 @@ fn startup_with_an_occupied_port_leaves_the_database_uncreated() {
     assert!(!working_directory.path().join("ruxt.db").exists());
 }
 
+#[test]
+fn only_serve_requires_a_valid_bind_address() {
+    let working_directory = tempfile::tempdir().unwrap();
+    let database = working_directory.path().join("ruxt.db");
+    let command = |subcommand: &str| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_{{project_name}}"))
+            .current_dir(working_directory.path())
+            .env_remove("DATABASE_URL")
+            .env("BIND_ADDR", "not-a-socket-address")
+            .arg(subcommand)
+            .output()
+            .unwrap()
+    };
+
+    let export = command("openapi");
+    assert!(
+        export.status.success(),
+        "{}",
+        String::from_utf8_lossy(&export.stderr)
+    );
+    let document: Value = serde_json::from_slice(&export.stdout).unwrap();
+    assert!(document["paths"]["/notes"]["post"].is_object());
+    assert!(!database.exists());
+
+    let serve = command("serve");
+    assert_eq!(serve.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&serve.stderr).contains("invalid HTTP bind address"));
+    assert!(!database.exists());
+
+    let migrate = command("migrate");
+    assert!(
+        migrate.status.success(),
+        "{}",
+        String::from_utf8_lossy(&migrate.stderr)
+    );
+    assert!(database.is_file());
+}
+
 async fn test_app() -> TestClient {
     let database = ruxt_db::connect("sqlite::memory:").await.unwrap();
     ruxt_db::migrate(&database, &MIGRATOR).await.unwrap();

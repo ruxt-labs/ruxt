@@ -3,7 +3,7 @@ use std::sync::LazyLock;
 use aide::{
     axum::routing::ApiMethodRouter,
     openapi::{
-        Info, OpenApi, Parameter, ParameterData, ParameterSchemaOrContent, ReferenceOr,
+        Components, Info, OpenApi, Parameter, ParameterData, ParameterSchemaOrContent, ReferenceOr,
         SchemaObject,
     },
     scalar::Scalar,
@@ -138,6 +138,7 @@ impl App {
 }
 
 fn complete_path_parameters(document: &mut OpenApi) {
+    let components = document.components.as_ref();
     let Some(paths) = document.paths.as_mut() else {
         return;
     };
@@ -147,9 +148,11 @@ fn complete_path_parameters(document: &mut OpenApi) {
         };
         let names: Vec<_> = path
             .split('/')
-            .filter_map(|segment| segment.strip_prefix('{')?.strip_suffix('}'))
+            .filter_map(path_capture_name)
+            .map(|name| (name, name.strip_prefix('*').unwrap_or(name)))
             .collect();
 
+        normalize_path_parameters(&mut item.parameters, &names);
         let operations = [
             &mut item.get,
             &mut item.put,
@@ -162,28 +165,15 @@ fn complete_path_parameters(document: &mut OpenApi) {
         ];
         for operation in operations.into_iter().flatten() {
             let schemas = operation.extensions.shift_remove(POSITIONAL_PATH_SCHEMAS);
-            for (index, &name) in names.iter().enumerate() {
-                // Axum strips the star from the capture name. OpenAPI uses the
-                // template name verbatim, so keep the typed parameter and rename it.
-                let capture = name.strip_prefix('*').unwrap_or(name);
-                let existing =
-                    operation
-                        .parameters
-                        .iter_mut()
-                        .find_map(|parameter| match parameter {
-                            ReferenceOr::Item(Parameter::Path { parameter_data, .. })
-                                if parameter_data.name == name
-                                    || parameter_data.name == capture =>
-                            {
-                                Some(parameter_data)
-                            }
-                            _ => None,
-                        });
-                if let Some(parameter) = existing {
-                    if parameter.name != name {
-                        parameter.name = name.into();
-                    }
-                    parameter.required = true;
+            normalize_path_parameters(&mut operation.parameters, &names);
+            for (index, &(name, _)) in names.iter().enumerate() {
+                // A generated operation parameter would override an inherited annotation.
+                if operation
+                    .parameters
+                    .iter()
+                    .chain(&item.parameters)
+                    .any(|parameter| required_path_name(parameter, components) == Some(name))
+                {
                     continue;
                 }
 
@@ -217,5 +207,90 @@ fn complete_path_parameters(document: &mut OpenApi) {
                     }));
             }
         }
+    }
+}
+
+fn normalize_path_parameters(parameters: &mut Vec<ReferenceOr<Parameter>>, names: &[(&str, &str)]) {
+    parameters.retain_mut(|parameter| {
+        let ReferenceOr::Item(Parameter::Path { parameter_data, .. }) = parameter else {
+            return true;
+        };
+        // A Path DTO can include defaulted fields. Match only route captures.
+        let Some(name) = names.iter().find_map(|&(name, capture)| {
+            (parameter_data.name == name || parameter_data.name == capture).then_some(name)
+        }) else {
+            return false;
+        };
+        // Axum strips the star from catch-all capture names.
+        if parameter_data.name != name {
+            parameter_data.name = name.into();
+        }
+        parameter_data.required = true;
+        true
+    });
+}
+
+fn required_path_name<'a>(
+    parameter: &'a ReferenceOr<Parameter>,
+    components: Option<&'a Components>,
+) -> Option<&'a str> {
+    let parameter = match parameter {
+        ReferenceOr::Item(parameter) => parameter,
+        ReferenceOr::Reference { reference, .. } => {
+            let key = reference.strip_prefix("#/components/parameters/")?;
+            components?.parameters.get(key)?.as_item()?
+        }
+    };
+    let Parameter::Path { parameter_data, .. } = parameter else {
+        return None;
+    };
+    parameter_data
+        .required
+        .then_some(parameter_data.name.as_str())
+}
+
+fn path_capture_name(segment: &str) -> Option<&str> {
+    let mut remaining = segment;
+    loop {
+        let (_, after_open) = remaining.split_once('{')?;
+        // Matchit escapes a literal opening brace by doubling it.
+        if let Some(after_literal) = after_open.strip_prefix('{') {
+            remaining = after_literal;
+        } else {
+            return after_open.split_once('}').map(|(name, _)| name);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn path_item_component_parameter_satisfies_capture() {
+        let mut document = serde_json::from_str(
+            r##"{
+            "openapi": "3.1.0",
+            "info": {"title": "Local parameter reference", "version": "0.1.1"},
+            "paths": {"/items/{id}": {
+                "parameters": [{"$ref": "#/components/parameters/ItemId"}],
+                "get": {"responses": {"200": {"description": "OK"}}}
+            }},
+            "components": {"parameters": {"ItemId": {
+                "in": "path", "name": "id", "required": true, "schema": {"type": "integer"}
+            }}}
+        }"##,
+        )
+        .unwrap();
+        complete_path_parameters(&mut document);
+
+        let document = serde_json::to_value(document).unwrap();
+        let path = &document["paths"]["/items/{id}"];
+        assert_eq!(
+            path["parameters"],
+            json!([{"$ref": "#/components/parameters/ItemId"}])
+        );
+        assert!(path["get"].get("parameters").is_none());
     }
 }

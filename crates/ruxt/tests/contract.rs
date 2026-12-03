@@ -217,6 +217,145 @@ async fn openapi_path_uses_value_schemas_for_sequence_and_map_captures() {
 }
 
 #[tokio::test]
+async fn openapi_path_describes_captures_and_preserves_query_parameters() {
+    #[derive(Deserialize, Serialize, JsonSchema)]
+    struct ItemPath {
+        /// Item identifier.
+        #[serde(default)]
+        id: u32,
+        #[serde(default)]
+        page: u32,
+    }
+
+    #[derive(Deserialize, Serialize, JsonSchema)]
+    struct PageFilter {
+        page: Option<u32>,
+    }
+
+    let client = TestClient::new(
+        App::new("Path defaults", "0.1.1")
+            .api_route(
+                "/items/item-{id}",
+                get(
+                    |Path(path): Path<ItemPath>, Query(query): Query<PageFilter>| async move {
+                        Json(json!({"id": path.id, "path_page": path.page, "page": query.page}))
+                    },
+                ),
+            )
+            .into_router(),
+    );
+
+    let response = client.request(Method::GET, "/items/item-5?page=2").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        payload(response).await,
+        json!({"id": 5, "path_page": 0, "page": 2})
+    );
+
+    let document = payload(client.request(Method::GET, "/openapi.json").await).await;
+    let parameters = document["paths"]["/items/item-{id}"]["get"]["parameters"]
+        .as_array()
+        .unwrap();
+    assert_eq!(parameters.len(), 2);
+    let path = parameters
+        .iter()
+        .find(|parameter| parameter["in"] == "path")
+        .unwrap();
+    assert_eq!(path["name"], "id");
+    assert_eq!(path["description"], "Item identifier.");
+    assert_eq!(path["required"], true);
+    assert_eq!(path["schema"]["type"], "integer");
+    let query = parameters
+        .iter()
+        .find(|parameter| parameter["in"] == "query")
+        .unwrap();
+    assert_eq!(query["name"], "page");
+}
+
+#[tokio::test]
+async fn openapi_honors_path_item_annotations_and_operation_overrides() {
+    use ruxt::axum::extract::Path as AxumPath;
+
+    let methods = get(|AxumPath(id): AxumPath<u32>| async move { Json(id) }).post_with(
+        |Path(slug): Path<String>| async move { Json(slug) },
+        |mut operation| {
+            operation.inner_mut().parameters.push(
+                serde_json::from_value(json!({
+                    "in": "path",
+                    "name": "id",
+                    "description": "Slug to update.",
+                    "schema": {"type": "string"}
+                }))
+                .unwrap(),
+            );
+            operation
+        },
+    );
+    let routes = ApiRouter::new().api_route_with("/manual/{id}", methods, |mut path| {
+        path.inner_mut().parameters.push(
+            serde_json::from_value(json!({
+                "in": "path",
+                "name": "id",
+                "required": true,
+                "description": "Item identifier.",
+                "schema": {"type": "integer", "minimum": 1}
+            }))
+            .unwrap(),
+        );
+        path
+    });
+    let client = TestClient::new(
+        App::new("Manual path parameters", "0.1.1")
+            .merge(routes)
+            .into_router(),
+    );
+
+    let read = client.request(Method::GET, "/manual/5").await;
+    assert_eq!(read.status(), StatusCode::OK);
+    assert_eq!(payload(read).await, 5);
+    let write = client.request(Method::POST, "/manual/notebook").await;
+    assert_eq!(write.status(), StatusCode::OK);
+    assert_eq!(payload(write).await, "notebook");
+
+    let document = payload(client.request(Method::GET, "/openapi.json").await).await;
+    let path = &document["paths"]["/manual/{id}"];
+    let inherited = path["parameters"].as_array().unwrap();
+    assert_eq!(inherited.len(), 1);
+    assert_eq!(inherited[0]["required"], true);
+    assert_eq!(inherited[0]["description"], "Item identifier.");
+    assert_eq!(
+        inherited[0]["schema"],
+        json!({"type": "integer", "minimum": 1})
+    );
+    assert!(path["get"].get("parameters").is_none());
+
+    let overridden = path["post"]["parameters"].as_array().unwrap();
+    assert_eq!(overridden.len(), 1);
+    assert_eq!(overridden[0]["name"], "id");
+    assert_eq!(overridden[0]["required"], true);
+    assert_eq!(overridden[0]["description"], "Slug to update.");
+    assert_eq!(overridden[0]["schema"]["type"], "string");
+}
+
+#[tokio::test]
+async fn escaped_route_braces_do_not_document_a_parameter() {
+    let client = TestClient::new(
+        App::new("Literal braces", "0.1.1")
+            .api_route("/items/{{literal}}", get(|| async { Json("literal") }))
+            .into_router(),
+    );
+
+    let response = client.request(Method::GET, "/items/{literal}").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(payload(response).await, "literal");
+
+    let document = payload(client.request(Method::GET, "/openapi.json").await).await;
+    let operation = &document["paths"]["/items/{{literal}}"]["get"];
+    assert!(operation.is_object());
+    assert!(operation.get("parameters").is_none());
+}
+
+#[tokio::test]
 async fn openapi_path_matches_wildcard_template_names() {
     #[derive(Deserialize, Serialize, JsonSchema)]
     struct AssetPath {
@@ -251,6 +390,140 @@ async fn openapi_path_matches_wildcard_template_names() {
     assert_eq!(parameters[0]["in"], "path");
     assert_eq!(parameters[0]["required"], true);
     assert_eq!(parameters[0]["description"], "Path to the asset.");
+}
+
+#[tokio::test]
+async fn query_collections_match_openapi_form_serialization() {
+    #[derive(Deserialize, Serialize, JsonSchema)]
+    struct Selection {
+        #[serde(default)]
+        #[schemars(length(max = 2))]
+        ids: Vec<u32>,
+        optional_ids: Option<Vec<u32>>,
+        count: Option<u32>,
+        label: Option<String>,
+    }
+
+    let client = TestClient::new(
+        App::new("Query collections", "0.1.1")
+            .api_route(
+                "/selection",
+                get(|Query(selection): Query<Selection>| async move { Json(selection) }),
+            )
+            .into_router(),
+    );
+
+    for (uri, expected) in [
+        (
+            "/selection",
+            json!({"ids": [], "optional_ids": null, "count": null, "label": null}),
+        ),
+        (
+            "/selection?count=3&label=",
+            json!({"ids": [], "optional_ids": null, "count": 3, "label": ""}),
+        ),
+        (
+            "/selection?ids=4&optional_ids=7&label=",
+            json!({"ids": [4], "optional_ids": [7], "count": null, "label": ""}),
+        ),
+        (
+            "/selection?%69ds=4&label=A%2BB+C&ids=6&optional_ids=7&optional_ids=8&count=3",
+            json!({"ids": [4, 6], "optional_ids": [7, 8], "count": 3, "label": "A+B C"}),
+        ),
+    ] {
+        let response = client.request(Method::GET, uri).await;
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        assert_eq!(payload(response).await, expected, "{uri}");
+    }
+
+    for uri in [
+        "/selection?count=",
+        "/selection?count=3&count=4",
+        "/selection?ids=4&count=",
+        "/selection?ids=4&count=3&count=4",
+        "/selection?ids=not-a-number",
+        "/selection?ids=1&ids=2&ids=3&count=",
+    ] {
+        let body = problem(
+            client.request(Method::GET, uri).await,
+            StatusCode::BAD_REQUEST,
+            "validation_error",
+        )
+        .await;
+        assert_eq!(
+            body,
+            json!({
+                "type": "about:blank",
+                "status": 400,
+                "title": "Bad Request",
+                "code": "validation_error",
+                "detail": "The request input is invalid.",
+                "errors": [{
+                    "location": "query",
+                    "pointer": "",
+                    "code": "invalid_value",
+                    "message": "The parameter could not be decoded."
+                }]
+            }),
+            "{uri}"
+        );
+    }
+
+    let body = problem(
+        client
+            .request(Method::GET, "/selection?ids=1&ids=2&ids=3")
+            .await,
+        StatusCode::BAD_REQUEST,
+        "validation_error",
+    )
+    .await;
+    assert_eq!(body["errors"][0]["pointer"], "/ids");
+    assert_eq!(body["errors"][0]["code"], "maxItems");
+
+    let document = payload(client.request(Method::GET, "/openapi.json").await).await;
+    let parameters = document["paths"]["/selection"]["get"]["parameters"]
+        .as_array()
+        .unwrap();
+    let ids = parameters
+        .iter()
+        .find(|parameter| parameter["name"] == "ids")
+        .unwrap();
+    assert_eq!(ids["in"], "query");
+    assert_eq!(ids["style"], "form");
+    assert!(ids["explode"].as_bool().unwrap_or(true));
+    assert!(!ids["required"].as_bool().unwrap_or(false));
+    assert_eq!(ids["schema"]["type"], "array");
+    assert_eq!(ids["schema"]["items"]["type"], "integer");
+    assert_eq!(ids["schema"]["maxItems"], 2);
+}
+
+#[tokio::test]
+async fn query_keeps_scalar_map_and_raw_pair_decoding() {
+    let client = TestClient::new(
+        App::new("Query compatibility", "0.1.1")
+            .api_route(
+                "/map",
+                get(|Query(map): Query<BTreeMap<String, String>>| async move { Json(map) }),
+            )
+            .api_route(
+                "/pairs",
+                get(|Query(pairs): Query<Vec<(String, String)>>| async move { Json(pairs) }),
+            )
+            .into_router(),
+    );
+
+    let map = client.request(Method::GET, "/map?id=1&id=2").await;
+    assert_eq!(map.status(), StatusCode::OK);
+    assert_eq!(payload(map).await, json!({"id": "2"}));
+
+    let pairs = client
+        .request(Method::GET, "/pairs?id=1&category=2&id=3")
+        .await;
+    assert_eq!(pairs.status(), StatusCode::OK);
+    assert_eq!(
+        payload(pairs).await,
+        json!([["id", "1"], ["category", "2"], ["id", "3"]])
+    );
 }
 
 #[tokio::test]

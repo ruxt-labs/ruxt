@@ -1,7 +1,10 @@
 use std::error::Error;
 use std::fs;
+use std::sync::Arc;
 
 use ruxt_db::{MigrateError, Migrator, SqlitePool, connect, migrate, rollback};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use tokio::{sync::Barrier, task::JoinSet};
 
 static MIGRATOR: Migrator = ruxt_db::migrate!("./tests/migrations");
 
@@ -70,6 +73,84 @@ async fn file_database_persists_across_pools_and_enforces_foreign_keys()
 }
 
 #[tokio::test]
+async fn concurrent_pools_can_initialize_a_cold_file() -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let workers = 6;
+
+    // A cold open can race during SQLite's switch to WAL. Use fresh files so
+    // each round exercises initialization, not the already-configured path.
+    for round in 0..12 {
+        let file = directory.path().join(format!("cold-{round}.sqlite"));
+        let url = format!("sqlite://{}", file.display());
+        let barrier = Arc::new(Barrier::new(workers));
+        let mut connections = JoinSet::new();
+        for _ in 0..workers {
+            let url = url.clone();
+            let barrier = barrier.clone();
+            connections.spawn(async move {
+                barrier.wait().await;
+                connect(&url).await
+            });
+        }
+
+        let mut pools = Vec::new();
+        while let Some(connection) = connections.join_next().await {
+            pools.push(connection??);
+        }
+        assert_eq!(pools.len(), workers);
+        for pool in pools {
+            let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+                .fetch_one(&pool)
+                .await?;
+            assert_eq!(mode, "wal");
+            let foreign_keys: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+                .fetch_one(&pool)
+                .await?;
+            assert_eq!(foreign_keys, 1);
+            pool.close().await;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn connect_preserves_explicit_file_modes() -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let file = directory.path().join("existing.sqlite");
+    let url = format!("sqlite://{}", file.display());
+    assert!(connect(&format!("{url}?mode=rw")).await.is_err());
+    assert!(!file.exists());
+
+    let legacy = SqlitePoolOptions::new()
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(&file)
+                .create_if_missing(true)
+                .journal_mode(SqliteJournalMode::Delete),
+        )
+        .await?;
+    sqlx::query("CREATE TABLE notes (id INTEGER)")
+        .execute(&legacy)
+        .await?;
+    legacy.close().await;
+
+    let read_only = connect(&format!("{url}?mode=ro")).await?;
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+        .fetch_one(&read_only)
+        .await?;
+    assert_eq!(mode, "delete");
+    assert!(table_exists(&read_only, "notes").await?);
+    assert!(
+        sqlx::query("INSERT INTO notes VALUES (1)")
+            .execute(&read_only)
+            .await
+            .is_err()
+    );
+    read_only.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn rollback_uses_an_applied_target_and_can_reapply() -> Result<(), Box<dyn Error>> {
     let pool = connect("sqlite::memory:").await?;
     migrate(&pool, &MIGRATOR).await?;
@@ -106,6 +187,83 @@ async fn failed_migration_leaves_the_previous_schema_intact() -> Result<(), Box<
     assert!(migrate(&pool, &migrator).await.is_err());
     assert!(!table_exists(&pool, "first").await?);
     assert!(!table_exists(&pool, "_sqlx_migrations").await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn migrate_rejects_late_versions_and_preserves_existing_history() -> Result<(), Box<dyn Error>>
+{
+    let directory = tempfile::tempdir()?;
+    let migrations = directory.path().join("migrations");
+    fs::create_dir(&migrations)?;
+    fs::write(
+        migrations.join("1_create_coordinates.sql"),
+        "CREATE TABLE coordinates (x INTEGER, y INTEGER);
+         INSERT INTO coordinates VALUES (1, 1);",
+    )?;
+    fs::write(
+        migrations.join("3_change_y.sql"),
+        "UPDATE coordinates SET y = y + x;",
+    )?;
+
+    let url = format!("sqlite://{}", directory.path().join("app.sqlite").display());
+    let original = connect(&url).await?;
+    // SQLx creates the same history table and checksums as Ruxt 0.1.0.
+    Migrator::new(migrations.as_path())
+        .await?
+        .run(&original)
+        .await?;
+    original.close().await;
+
+    fs::write(
+        migrations.join("2_change_x.sql"),
+        "UPDATE coordinates SET x = x + y;",
+    )?;
+    fs::write(
+        migrations.join("4_add_marker.sql"),
+        "CREATE TABLE marker (id INTEGER);",
+    )?;
+    let pool = connect(&url).await?;
+    let full = Migrator::new(migrations.as_path()).await?;
+    let error = migrate(&pool, &full).await.unwrap_err();
+    assert!(matches!(error, MigrateError::VersionTooOld(2, 3)));
+
+    let mut pending = Migrator::with_migrations(
+        full.iter()
+            .filter(|migration| matches!(migration.version, 2 | 4))
+            .cloned()
+            .collect(),
+    );
+    pending.set_ignore_missing(true);
+    let error = migrate(&pool, &pending).await.unwrap_err();
+    assert!(matches!(error, MigrateError::VersionTooOld(2, 3)));
+
+    let coordinates: (i64, i64) = sqlx::query_as("SELECT x, y FROM coordinates")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(coordinates, (1, 2));
+    assert!(!table_exists(&pool, "marker").await?);
+    let history: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&pool)
+            .await?;
+    assert_eq!(history, [1, 3]);
+
+    let mut append = Migrator::with_migrations(
+        full.iter()
+            .filter(|migration| migration.version == 4)
+            .cloned()
+            .collect(),
+    );
+    append.set_ignore_missing(true);
+    migrate(&pool, &append).await?;
+    assert!(table_exists(&pool, "marker").await?);
+    let history: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&pool)
+            .await?;
+    assert_eq!(history, [1, 3, 4]);
+    pool.close().await;
     Ok(())
 }
 
@@ -149,6 +307,25 @@ async fn rollback_rejects_an_edited_migration_that_would_remain_applied()
     let error = rollback(&pool, &edited, 1).await.unwrap_err();
     assert!(matches!(error, MigrateError::VersionMismatch(1)));
     assert!(table_exists(&pool, "second").await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn migration_history_preserves_error_precedence() -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    fs::write(
+        directory.path().join("1_create_widgets.up.sql"),
+        "CREATE TABLE widgets (id TEXT);",
+    )?;
+    let edited_subset = Migrator::new(directory.path()).await?;
+    let pool = connect("sqlite::memory:").await?;
+    migrate(&pool, &MIGRATOR).await?;
+
+    let apply_error = migrate(&pool, &edited_subset).await.unwrap_err();
+    assert!(matches!(apply_error, MigrateError::VersionMissing(2)));
+    let rollback_error = rollback(&pool, &edited_subset, 0).await.unwrap_err();
+    assert!(matches!(rollback_error, MigrateError::VersionMissing(2)));
+    assert!(table_exists(&pool, "widget_notes").await?);
     Ok(())
 }
 

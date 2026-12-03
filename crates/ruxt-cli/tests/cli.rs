@@ -161,3 +161,41 @@ fn invalid_migration_name_does_not_create_files() -> Result<()> {
     assert!(!project.path().join("migrations").exists());
     Ok(())
 }
+
+#[test]
+fn migration_versions_ignore_directories_named_like_sql_files() -> Result<()> {
+    const EXISTING_VERSION: i64 = 8_000_000_000_000_000_000;
+    let project = tempfile::tempdir()?;
+    fs::write(
+        project.path().join("Cargo.toml"),
+        "[package]\nname = \"example\"\n",
+    )?;
+    let migrations = project.path().join("migrations");
+    fs::create_dir(&migrations)?;
+    let archive = migrations.join(format!("{}_archive.sql", i64::MAX));
+    fs::create_dir(&archive)?;
+    let existing = migrations.join(format!("{EXISTING_VERSION}_existing.up.sql"));
+    fs::write(&existing, "SELECT 1;\n")?;
+
+    assert_success(
+        &cli()
+            .current_dir(project.path())
+            .args(["make", "migration", "add_labels"])
+            .output()?,
+    );
+
+    let next = EXISTING_VERSION + 1;
+    assert!(
+        migrations
+            .join(format!("{next}_add_labels.up.sql"))
+            .is_file()
+    );
+    assert!(
+        migrations
+            .join(format!("{next}_add_labels.down.sql"))
+            .is_file()
+    );
+    assert!(archive.is_dir());
+    assert_eq!(fs::read_to_string(existing)?, "SELECT 1;\n");
+    Ok(())
+}

@@ -10,7 +10,7 @@ The `ruxt` command generates source files. The generated application's binary ru
 | `ruxt new <path> --framework-path <root>` | Records dependency paths to `crates/ruxt` and `crates/ruxt-db` in the specified checkout. |
 | `ruxt make migration <name> --project <path>` | Adds two SQL files under `migrations/`, next to the project's `Cargo.toml`. `--project` defaults to the current directory. |
 
-A SQL migration name starts with an ASCII letter and can contain ASCII letters, digits, hyphens, and underscores. Both files receive the same version number, which is based on the current time and existing migration files in the project.
+A SQL migration name starts with an ASCII letter and can contain ASCII letters, digits, hyphens, and underscores. Both files receive the same version number, which is based on the current time and versions of existing SQL migration files. Subdirectories are ignored.
 
 From the Ruxt repository root, you can also run the generator with `cargo run --locked -p ruxt-cli -- <arguments>`. To list options, run `ruxt new --help` or `ruxt make migration --help`.
 
@@ -39,6 +39,6 @@ Run these commands from the generated application directory.
 | `cargo run --locked -- rollback <version>` | Rolls back applied migrations above the specified version. `0` rolls back all applied migrations. |
 | `cargo run --locked -- openapi` | Writes OpenAPI JSON to stdout. Use `--output <file>` or `-o <file>` to write to a file. |
 
-Set the server address with `--bind` or `BIND_ADDR`. The default is `127.0.0.1:3000`. Set the database URL with `--database-url` or `DATABASE_URL`. The default is `sqlite://ruxt.db`. A CLI option takes precedence over its environment variable. `RUST_LOG` sets the log filter. Logs go to stderr.
+Set the server address with `--bind` or `BIND_ADDR`. The default is `127.0.0.1:3000`. Only `serve` uses this setting. Set the database URL with `--database-url` or `DATABASE_URL`. The default is `sqlite://ruxt.db`. A CLI option takes precedence over its environment variable. `RUST_LOG` sets the log filter. Logs go to stderr.
 
 [Migrations and rollback](sqlite.md) · [Deployment settings](deploy.md)
