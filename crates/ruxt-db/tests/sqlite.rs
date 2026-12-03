@@ -1,0 +1,248 @@
+use std::error::Error;
+use std::fs;
+
+use ruxt_db::{MigrateError, Migrator, SqlitePool, connect, migrate, rollback};
+
+static MIGRATOR: Migrator = ruxt_db::migrate!("./tests/migrations");
+
+async fn table_exists(pool: &SqlitePool, name: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = ? AND type = 'table')",
+    )
+    .bind(name)
+    .fetch_one(pool)
+    .await
+}
+
+#[tokio::test]
+async fn pool_uses_the_patched_sqlite_library() -> Result<(), Box<dyn Error>> {
+    let pool = connect("sqlite::memory:").await?;
+    let version: String = sqlx::query_scalar("SELECT sqlite_version()")
+        .fetch_one(&pool)
+        .await?;
+    let mut parts = version.split('.');
+    let major = parts.next().unwrap().parse::<u32>()?;
+    let minor = parts.next().unwrap().parse::<u32>()?;
+    assert!((major, minor) >= (3, 54), "SQLite {version}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn file_database_persists_across_pools_and_enforces_foreign_keys()
+-> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("app.sqlite");
+    let url = format!("sqlite://{}", path.display());
+    let pool = connect(&url).await?;
+    let other_pool = connect(&url).await?;
+    let (first, second) = tokio::join!(migrate(&pool, &MIGRATOR), migrate(&other_pool, &MIGRATOR));
+    first?;
+    second?;
+    other_pool.close().await;
+    sqlx::query("INSERT INTO widgets (name) VALUES (?)")
+        .bind("first widget")
+        .execute(&pool)
+        .await?;
+    pool.close().await;
+
+    let pool = connect(&url).await?;
+    migrate(&pool, &MIGRATOR).await?;
+    let name: String = sqlx::query_scalar("SELECT name FROM widgets")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(name, "first widget");
+    let journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(journal_mode, "wal");
+    let error = sqlx::query("INSERT INTO widget_notes (widget_id, note) VALUES (9, 'missing')")
+        .execute(&pool)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .as_database_error()
+            .unwrap()
+            .is_foreign_key_violation()
+    );
+    pool.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn rollback_uses_an_applied_target_and_can_reapply() -> Result<(), Box<dyn Error>> {
+    let pool = connect("sqlite::memory:").await?;
+    migrate(&pool, &MIGRATOR).await?;
+    let invalid_target = rollback(&pool, &MIGRATOR, 9).await.unwrap_err();
+    assert!(matches!(invalid_target, MigrateError::VersionNotPresent(9)));
+    assert!(table_exists(&pool, "widget_notes").await?);
+
+    rollback(&pool, &MIGRATOR, 1).await?;
+    assert!(table_exists(&pool, "widgets").await?);
+    assert!(!table_exists(&pool, "widget_notes").await?);
+    assert!(rollback(&pool, &MIGRATOR, 2).await.is_err());
+
+    rollback(&pool, &MIGRATOR, 0).await?;
+    assert!(!table_exists(&pool, "widgets").await?);
+    migrate(&pool, &MIGRATOR).await?;
+    assert!(table_exists(&pool, "widget_notes").await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_migration_leaves_the_previous_schema_intact() -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    fs::write(
+        directory.path().join("1_first.sql"),
+        "CREATE TABLE first (id INTEGER);",
+    )?;
+    fs::write(
+        directory.path().join("2_broken.sql"),
+        "INSERT INTO absent VALUES (1);",
+    )?;
+    let migrator = Migrator::new(directory.path()).await?;
+    let pool = connect("sqlite://test-schema?mode=memory&cache=private").await?;
+
+    assert!(migrate(&pool, &migrator).await.is_err());
+    assert!(!table_exists(&pool, "first").await?);
+    assert!(!table_exists(&pool, "_sqlx_migrations").await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rollback_rejects_migrations_without_a_down_script() -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    fs::write(
+        directory.path().join("1_first.sql"),
+        "CREATE TABLE first (id INTEGER);",
+    )?;
+    let migrator = Migrator::new(directory.path()).await?;
+    let pool = connect("sqlite::memory:").await?;
+    migrate(&pool, &migrator).await?;
+
+    let error = rollback(&pool, &migrator, 0).await.unwrap_err();
+    assert!(error.to_string().contains("migration 1 has no down script"));
+    assert!(table_exists(&pool, "first").await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rollback_rejects_an_edited_migration_that_would_remain_applied()
+-> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let first = directory.path().join("1_first.up.sql");
+    fs::write(&first, "CREATE TABLE first (id INTEGER);")?;
+    fs::write(
+        directory.path().join("2_second.up.sql"),
+        "CREATE TABLE second (id INTEGER);",
+    )?;
+    fs::write(
+        directory.path().join("2_second.down.sql"),
+        "DROP TABLE second;",
+    )?;
+    let pool = connect("sqlite::memory:").await?;
+    let original = Migrator::new(directory.path()).await?;
+    migrate(&pool, &original).await?;
+
+    fs::write(&first, "CREATE TABLE first (id TEXT);")?;
+    let edited = Migrator::new(directory.path()).await?;
+    let error = rollback(&pool, &edited, 1).await.unwrap_err();
+    assert!(matches!(error, MigrateError::VersionMismatch(1)));
+    assert!(table_exists(&pool, "second").await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_down_migration_leaves_the_entire_schema_intact() -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    for (version, table, down) in [
+        (1, "first", "DROP TABLE first;"),
+        (2, "second", "DROP TABLE missing;"),
+        (3, "third", "DROP TABLE third;"),
+    ] {
+        fs::write(
+            directory.path().join(format!("{version}_{table}.up.sql")),
+            format!("CREATE TABLE {table} (id INTEGER);"),
+        )?;
+        fs::write(
+            directory.path().join(format!("{version}_{table}.down.sql")),
+            down,
+        )?;
+    }
+    let migrator = Migrator::new(directory.path()).await?;
+    let pool = connect("sqlite::memory:").await?;
+    migrate(&pool, &migrator).await?;
+
+    let error = rollback(&pool, &migrator, 1).await.unwrap_err();
+    assert!(matches!(error, MigrateError::ExecuteMigration(_, 2)));
+    assert!(table_exists(&pool, "second").await?);
+    assert!(table_exists(&pool, "third").await?);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(count, 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn duplicate_migration_scripts_are_rejected_before_application() -> Result<(), Box<dyn Error>>
+{
+    let directory = tempfile::tempdir()?;
+    fs::write(
+        directory.path().join("1_first.up.sql"),
+        "CREATE TABLE first (id INTEGER);",
+    )?;
+    fs::write(
+        directory.path().join("1_first.down.sql"),
+        "DROP TABLE first;",
+    )?;
+    fs::write(directory.path().join("1_alternate.down.sql"), "SELECT 1;")?;
+    let migrator = Migrator::new(directory.path()).await?;
+    let pool = connect("sqlite::memory:").await?;
+
+    let error = migrate(&pool, &migrator).await.unwrap_err();
+    assert!(error.to_string().contains("more than one down script"));
+    assert!(!table_exists(&pool, "first").await?);
+    assert!(!table_exists(&pool, "_sqlx_migrations").await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn ignore_missing_only_allows_missing_migrations_that_stay_applied()
+-> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let path = "2_create_widget_notes.up.sql";
+    fs::write(
+        directory.path().join(path),
+        include_str!("migrations/2_create_widget_notes.up.sql"),
+    )?;
+    let mut subset = Migrator::new(directory.path()).await?;
+    let pool = connect("sqlite::memory:").await?;
+    migrate(&pool, &MIGRATOR).await?;
+
+    let error = rollback(&pool, &subset, 2).await.unwrap_err();
+    assert!(matches!(error, MigrateError::VersionMissing(1)));
+    subset.set_ignore_missing(true);
+    rollback(&pool, &subset, 2).await?;
+    assert!(table_exists(&pool, "widgets").await?);
+    assert!(table_exists(&pool, "widget_notes").await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rollback_uses_the_migrators_configured_history_table() -> Result<(), Box<dyn Error>> {
+    let mut migrator = Migrator::with_migrations(MIGRATOR.iter().cloned().collect());
+    migrator.dangerous_set_table_name("\"ruxt history\"");
+    let pool = connect("sqlite::memory:").await?;
+    migrate(&pool, &migrator).await?;
+    rollback(&pool, &migrator, 1).await?;
+
+    assert!(table_exists(&pool, "widgets").await?);
+    assert!(!table_exists(&pool, "widget_notes").await?);
+    assert!(!table_exists(&pool, "_sqlx_migrations").await?);
+    let version: i64 = sqlx::query_scalar("SELECT version FROM \"ruxt history\"")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(version, 1);
+    Ok(())
+}

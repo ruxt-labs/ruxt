@@ -1,0 +1,24 @@
+Third-party assets in the Ruxt documentation site
+
+mdBook 0.5.4 (MPL-2.0)
+https://github.com/rust-lang/mdBook/tree/v0.5.4
+https://raw.githubusercontent.com/rust-lang/mdBook/v0.5.4/LICENSE
+
+Highlight.js 10.1.1 (BSD-3-Clause)
+https://raw.githubusercontent.com/highlightjs/highlight.js/10.1.1/LICENSE
+
+Clipboard.js 2.0.4 (MIT)
+The pinned release names Zeno Rocha and links to the MIT terms. The local
+notice preserves his copyright attribution as given in the release.
+https://github.com/zenorocha/clipboard.js/blob/d17eca050e705ae4932fd1be3e96abe38bd3397c/readme.md#license
+https://zenorocha.mit-license.org/
+
+Elasticlunr 0.9.5 (MIT)
+https://raw.githubusercontent.com/weixsong/elasticlunr.js/v0.9.5/LICENSE
+
+Mark.js 8.11.1 (MIT)
+https://raw.githubusercontent.com/julkue/mark.js/8.11.1/LICENSE
+
+Font notices are copied from these mdBook 0.5.4 sources into fonts/:
+https://raw.githubusercontent.com/rust-lang/mdBook/v0.5.4/crates/mdbook-html/front-end/fonts/OPEN-SANS-LICENSE.txt
+https://raw.githubusercontent.com/rust-lang/mdBook/v0.5.4/crates/mdbook-html/front-end/fonts/SOURCE-CODE-PRO-LICENSE.txt

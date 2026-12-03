@@ -1,0 +1,14 @@
+/target/
+/.work/
+/.rust-library/
+/training/rust/
+/.codex/
+/.agent/plugins/
+/.agents/plugins/
+/plugins/
+/AGENTS.md
+/RESEARCH.md
+/.env
+*.db
+*.db-shm
+*.db-wal

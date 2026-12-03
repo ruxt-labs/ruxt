@@ -1,0 +1,18 @@
+[book]
+title = "Ruxt 0.1 Guide"
+description = "Build and test Rust APIs with Ruxt"
+language = "en"
+src = "src"
+
+[build]
+build-dir = "../target/ruxt-book"
+create-missing = false
+
+[rust]
+edition = "2024"
+
+[output.html]
+git-repository-url = "https://github.com/ruxt-labs/ruxt"
+
+[output.html.playground]
+runnable = false

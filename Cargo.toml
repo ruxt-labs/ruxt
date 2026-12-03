@@ -1,0 +1,23 @@
+[workspace]
+members = ["crates/ruxt", "crates/ruxt-db", "crates/ruxt-cli"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ruxt-labs/ruxt"
+homepage = "https://ruxt-labs.github.io/ruxt/"
+
+[workspace.dependencies]
+axum = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = "0.9"
+tokio = "1"
+tower = "0.5"
+tracing = "0.1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"

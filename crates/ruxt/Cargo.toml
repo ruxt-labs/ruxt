@@ -1,0 +1,29 @@
+[package]
+name = "ruxt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Typed Axum web applications with request validation and OpenAPI"
+publish = false
+
+[dependencies]
+aide = { version = "0.15.1", features = ["axum", "axum-json", "axum-query", "scalar"] }
+axum = { workspace = true, features = ["macros"] }
+jsonschema = { version = "0.64", default-features = false }
+mime = "0.3"
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_path_to_error = "0.1"
+tower = { workspace = true, features = ["util"] }
+tower-http = { version = "0.6", features = ["trace"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,22 @@
+[package]
+name = "ruxt-book-examples"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+ruxt = { path = "../../crates/ruxt" }
+schemars = "0.9"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
+
+[dev-dependencies]
+ruxt-db = { path = "../../crates/ruxt-db" }
+serde_json = "1"
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+
+[lints.rust]
+unsafe_code = "forbid"

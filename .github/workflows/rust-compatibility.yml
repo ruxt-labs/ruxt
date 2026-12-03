@@ -1,0 +1,92 @@
+name: Rust compatibility
+
+on:
+  push:
+    branches:
+      - '**'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Rust ${{ matrix.rust }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+        rust: ['1.100.0', '1.100.1']
+    env:
+      RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --component rustfmt
+          rustc --version
+          test "$(rustc --version | cut -d ' ' -f 2)" = "$RUSTUP_TOOLCHAIN"
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Lint workspace
+        run: cargo clippy --workspace --locked --all-features --all-targets -- -D warnings
+
+      - name: Test workspace
+        run: |
+          cargo test --workspace --locked --all-features --all-targets
+          cargo test --workspace --locked --all-features --doc
+
+      - name: Build API reference
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --locked --all-features --lib --no-deps
+
+      - name: Test documentation examples
+        run: cargo test --locked --all-targets --manifest-path docs/examples/Cargo.toml
+
+      - name: Generate starter
+        run: cargo run --locked -p ruxt-cli -- new .work/ci-app
+
+      - name: Test and lint starter
+        working-directory: .work/ci-app
+        run: |
+          cargo generate-lockfile
+          cargo test --locked --all-features --all-targets
+          cargo clippy --locked --all-features --all-targets -- -D warnings
+
+      - name: Verify starter OpenAPI export
+        working-directory: .work/ci-app
+        run: |
+          cargo run --locked --quiet -- openapi > openapi.stdout.json
+          cargo run --locked --quiet -- openapi --output openapi.json
+          cmp openapi.stdout.json openapi.json
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          document = json.loads(Path("openapi.json").read_text(encoding="utf-8"))
+          assert document["openapi"].startswith("3."), document["openapi"]
+          assert {"get", "post"} <= document["paths"]["/notes"].keys()
+          PY

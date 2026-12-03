@@ -1,0 +1,114 @@
+name: Documentation
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build documentation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    concurrency:
+      group: documentation-build-${{ github.ref }}
+      cancel-in-progress: true
+    env:
+      RUSTUP_TOOLCHAIN: '1.100.1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          rustc --version
+          test "$(rustc --version | cut -d ' ' -f 2)" = "$RUSTUP_TOOLCHAIN"
+
+      - name: Install mdBook
+        env:
+          MDBOOK_VERSION: 0.5.4
+          MDBOOK_SHA256: 3f28de05dafca9d0f2eab99c662116b0e37b89b1d96a08f8f430b9eeae958cd7
+        run: |
+          archive="mdbook-v${MDBOOK_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          url="https://github.com/rust-lang/mdBook/releases/download/v${MDBOOK_VERSION}/${archive}"
+          bin="$RUNNER_TEMP/mdbook-bin"
+          mkdir -p "$bin"
+          curl --fail --silent --show-error --location --retry 3 "$url" --output "$bin/$archive"
+          echo "$MDBOOK_SHA256  $bin/$archive" | sha256sum --check --strict
+          tar --extract --gzip --file "$bin/$archive" --directory "$bin" mdbook
+          echo "$bin" >> "$GITHUB_PATH"
+
+      - name: Build book
+        env:
+          MDBOOK_OUTPUT__HTML__SITE_URL: /${{ github.event.repository.name }}/
+        run: |
+          mdbook --version
+          mdbook build docs
+          test -s target/ruxt-book/index.html
+          grep -Fq "<base href=\"$MDBOOK_OUTPUT__HTML__SITE_URL\">" target/ruxt-book/404.html
+
+      - name: Build and stage public API reference
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo doc --workspace --locked --all-features --lib --no-deps --target-dir target
+          mkdir -p target/ruxt-book/api
+          cp -R target/doc/. target/ruxt-book/api/
+          # Rustdoc carries this relative link from tracing into our crate pages.
+          find target/ruxt-book/api -type f -name '*.html' -exec sed -i \
+            's|href="dispatcher#setting-the-default-subscriber"|href="https://docs.rs/tracing/0.1.44/tracing/dispatcher/index.html#setting-the-default-subscriber"|g' {} +
+          test -s target/ruxt-book/api/ruxt/index.html
+          test -s target/ruxt-book/api/ruxt_db/index.html
+          cat > target/ruxt-book/api/index.html <<'HTML'
+          <!doctype html>
+          <html lang="en">
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <title>Ruxt API reference</title>
+          <main>
+            <h1>Ruxt API reference</h1>
+            <ul>
+              <li><a href="ruxt/">ruxt</a></li>
+              <li><a href="ruxt_db/">ruxt_db</a></li>
+            </ul>
+            <p><a href="../">Ruxt guide</a></p>
+          </main>
+          </html>
+          HTML
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: target/ruxt-book
+          retention-days: 7
+
+  deploy:
+    name: Deploy GitHub Pages
+    if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    concurrency:
+      group: github-pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy documentation
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

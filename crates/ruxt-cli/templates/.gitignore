@@ -1,0 +1,6 @@
+/target/
+/.env
+/migrations/.ruxt.lock
+*.db
+*.db-shm
+*.db-wal
