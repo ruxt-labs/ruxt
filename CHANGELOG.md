@@ -1,5 +1,11 @@
 # Ruxt changelog
 
+## 0.1.2
+
+- JSON validation resolves generated schema references for names containing JSON Pointer delimiters. OpenAPI finalizes inline callback, webhook, and component path operations alongside ordinary routes.
+- SQLite pools resolve ordinary relative filenames before opening connections. Native SQLite URI settings for memory and read-only databases control how the pool opens them.
+- The generated `rollback` command requires an existing SQLite file and validates the version before opening a database. Deliberate in-memory URLs are supported.
+
 ## 0.1.1
 
 - OpenAPI infers path parameters from the route captures and preserves explicit path-item annotations. Typed query collections accept repeated form keys such as `?ids=1&ids=2` and retain input validation.

@@ -8,10 +8,10 @@ The [Ruxt book](https://ruxt-labs.github.io/ruxt/) includes tutorials, an API re
 
 ## Quick start
 
-Build Ruxt 0.1.1 from source with Rust 1.100.0 or 1.100.1 and the build tools for your platform. [Ruxt 0.1.1 source branch](https://github.com/ruxt-labs/ruxt/tree/release/0.1.1)
+Build Ruxt 0.1.2 from source with Rust 1.100.0 or 1.100.1 and the build tools for your platform. [Ruxt 0.1.2 source branch](https://github.com/ruxt-labs/ruxt/tree/release/0.1.2)
 
 ```console
-git clone --branch release/0.1.1 https://github.com/ruxt-labs/ruxt.git
+git clone --branch release/0.1.2 https://github.com/ruxt-labs/ruxt.git
 cd ruxt
 cargo run --locked -p ruxt-cli -- new .work/notes-api
 cd .work/notes-api

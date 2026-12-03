@@ -66,6 +66,71 @@ fn only_serve_requires_a_valid_bind_address() {
     assert!(database.is_file());
 }
 
+#[tokio::test]
+async fn rollback_uses_an_existing_database_and_a_nonnegative_version() {
+    let working_directory = tempfile::tempdir().unwrap();
+    let database = working_directory.path().join("rollback.db");
+    let database_url = "sqlite://rollback.db";
+    let command = |url: &str, arguments: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_{{project_name}}"))
+            .current_dir(working_directory.path())
+            .args(["--database-url", url])
+            .args(arguments)
+            .output()
+            .unwrap()
+    };
+
+    let invalid_version = command(database_url, &["rollback", "-1"]);
+    assert_eq!(invalid_version.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&invalid_version.stderr).contains("invalid value"));
+    assert!(!database.exists());
+
+    for url in [database_url, "sqlite://rollback.db?mode=rwc"] {
+        let missing = command(url, &["rollback", "0"]);
+        assert!(!missing.status.success());
+        assert!(
+            String::from_utf8_lossy(&missing.stderr).contains("opening existing SQLite database")
+        );
+        assert!(!database.exists());
+    }
+
+    let migrate = command(database_url, &["migrate"]);
+    assert!(
+        migrate.status.success(),
+        "{}",
+        String::from_utf8_lossy(&migrate.stderr)
+    );
+    assert!(database.is_file());
+    let rollback = command(database_url, &["rollback", "0"]);
+    assert!(
+        rollback.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rollback.stderr)
+    );
+
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&database)
+                .read_only(true),
+        )
+        .await
+        .unwrap();
+    let history_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(history_rows, 0);
+    pool.close().await;
+
+    let memory = command("sqlite::memory:", &["rollback", "0"]);
+    assert!(
+        memory.status.success(),
+        "{}",
+        String::from_utf8_lossy(&memory.stderr)
+    );
+}
+
 async fn test_app() -> TestClient {
     let database = ruxt_db::connect("sqlite::memory:").await.unwrap();
     ruxt_db::migrate(&database, &MIGRATOR).await.unwrap();

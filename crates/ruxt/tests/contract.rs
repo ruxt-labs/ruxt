@@ -8,7 +8,7 @@ use ruxt::{
         http::{Method, Request, StatusCode, header},
         response::Response,
     },
-    routing::{delete, get, post},
+    routing::{delete, get, post, post_with},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -785,6 +785,132 @@ fn resolve_schema<'a>(document: &'a Value, schema: &'a Value) -> &'a Value {
             .unwrap(),
         None => schema,
     }
+}
+
+#[tokio::test]
+async fn nested_renamed_schemas_validate_the_documented_json() {
+    #[derive(Deserialize, Serialize, JsonSchema)]
+    #[schemars(rename = "note/item~version #é%")]
+    struct Note {
+        #[schemars(range(min = 1))]
+        id: u32,
+        child: Option<Box<Note>>,
+    }
+
+    #[derive(Deserialize, Serialize, JsonSchema)]
+    struct Envelope {
+        item: Note,
+    }
+
+    let client = TestClient::new(
+        App::new("Renamed schema", "0.1.0")
+            .api_route(
+                "/notes",
+                post(|Json(input): Json<Envelope>| async move { Json(input) }),
+            )
+            .into_router(),
+    );
+    let valid = json!({"item": {"id": 5, "child": {"id": 6, "child": null}}});
+    let response = client.json(Method::POST, "/notes", &valid).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(payload(response).await, valid);
+
+    let invalid = json!({"item": {"id": 5, "child": {"id": 0, "child": null}}});
+    let issues = problem(
+        client.json(Method::POST, "/notes", &invalid).await,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "validation_error",
+    )
+    .await;
+    assert_eq!(issues["errors"][0]["pointer"], "/item/child");
+
+    let document = payload(client.request(Method::GET, "/openapi.json").await).await;
+    let input = &document["paths"]["/notes"]["post"]["requestBody"]["content"]["application/json"]
+        ["schema"];
+    let item = &resolve_schema(&document, input)["properties"]["item"];
+    let note = resolve_schema(&document, item);
+    assert_eq!(note["properties"]["id"]["minimum"], 1);
+    assert_eq!(
+        note["properties"]["child"]["anyOf"][0]["$ref"],
+        item["$ref"]
+    );
+}
+
+#[tokio::test]
+async fn nested_openapi_callbacks_resolve_requests_successes_and_default_problems() {
+    #[derive(Deserialize, JsonSchema)]
+    struct Subscription {
+        callback_url: String,
+    }
+
+    #[derive(Deserialize, Serialize, JsonSchema)]
+    struct Delivery {
+        receipt_url: String,
+    }
+
+    let client = TestClient::new(
+        App::new("Callbacks", "0.1.0")
+            .api_route(
+                "/subscribe",
+                post_with(
+                    |Json(subscription): Json<Subscription>| async move {
+                        Json(subscription.callback_url)
+                    },
+                    |operation| {
+                        operation.callback(
+                            "delivery",
+                            "{$request.body#/callback_url}",
+                            |callback| {
+                                callback.post(|delivery| {
+                                    delivery
+                                        .input::<Json<Delivery>>()
+                                        .response::<200, Json<Delivery>>()
+                                        .default_response::<ApiError>()
+                                        .callback(
+                                            "receipt",
+                                            "{$request.body#/receipt_url}",
+                                            |callback| {
+                                                callback.post(|receipt| {
+                                                    receipt
+                                                        .response::<200, Json<Delivery>>()
+                                                        .default_response::<ApiError>()
+                                                })
+                                            },
+                                        )
+                                })
+                            },
+                        )
+                    },
+                ),
+            )
+            .into_router(),
+    );
+    let document = payload(client.request(Method::GET, "/openapi.json").await).await;
+    let delivery = &document["paths"]["/subscribe"]["post"]["callbacks"]["delivery"]["{$request.body#/callback_url}"]
+        ["post"];
+    let input = &delivery["requestBody"]["content"]["application/json"]["schema"];
+    assert_eq!(
+        resolve_schema(&document, input)["properties"]["receipt_url"]["type"],
+        "string"
+    );
+
+    let receipt = &delivery["callbacks"]["receipt"]["{$request.body#/receipt_url}"]["post"];
+    for operation in [delivery, receipt] {
+        let responses = &operation["responses"];
+        let success = &responses["200"]["content"]["application/json"]["schema"];
+        let problem = &responses["default"]["content"]["application/problem+json"]["schema"];
+        assert_eq!(
+            resolve_schema(&document, success)["properties"]["receipt_url"]["type"],
+            "string"
+        );
+        assert_eq!(
+            resolve_schema(&document, problem)["properties"]["status"]["type"],
+            "integer"
+        );
+    }
+    let serialized = document.to_string();
+    assert!(!serialized.contains("x-ruxt-input-definitions"));
+    assert!(!serialized.contains("x-ruxt-output-definitions"));
 }
 
 #[tokio::test]

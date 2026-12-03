@@ -16,12 +16,16 @@ Call `ruxt_db::connect(url).await?` to open a pool.
 
 | URL | Behavior |
 | --- | --- |
-| `sqlite://ruxt.db` | Resolves the file relative to the working directory. Ruxt creates a writable file if needed. |
+| `sqlite://ruxt.db` | Resolves the file relative to the working directory when the pool opens. Ruxt creates a writable file if needed. |
 | `sqlite::memory:` | Opens a separate in-memory database with one connection. Use it for isolated tests. |
 | `sqlite://ruxt.db?mode=rw` | Opens an existing file for reading and writing. |
 | `sqlite://ruxt.db?mode=ro` | Opens an existing file in read-only mode. |
 
-Ruxt enables WAL for a writable file-backed database. Each connection enforces foreign keys and can wait up to five seconds for a lock. On Tokio, Ruxt retries `SQLITE_BUSY` from writable file initialization within that five-second window. A file-backed pool has up to five connections. Use a writable file for `serve` and migration commands. [SQLite busy-handler behavior](https://www.sqlite.org/c3ref/busy_handler.html)
+The pool reuses the resolved path for later connections. SQLite handles the paths and options in native `file:` URIs. Use an absolute native URI path if the process changes its working directory. Ruxt keeps in-memory URI modes on a single connection without idle or lifetime expiration. [SQLite URI filenames](https://www.sqlite.org/uri.html)
+
+Ruxt requests WAL for writable file databases and enables foreign keys on each connection. SQLite's busy handler uses a five-second timeout for `SQLITE_BUSY`. On Tokio, Ruxt retries this error during writable file initialization within that window. If you explicitly enable `cache=shared`, SQLx can wait longer for a shared-cache lock via SQLite's unlock notification. A file-backed pool has up to five connections. [SQLite busy handler](https://www.sqlite.org/c3ref/busy_handler.html) · [SQLite unlock notification](https://www.sqlite.org/unlock_notify.html)
+
+Use `ruxt_db::connect_existing(url).await?` to open an existing file without creating a missing one. In the outer SQLx URL, `mode=rwc` behaves as `mode=rw` for this call. For a native `file:` URI with its own access parameter, use `mode=rw` for a writable file. `connect_existing` rejects native `mode=rwc` for file databases and still opens memory or unnamed temporary databases. The generated `rollback` command uses this function. [Application commands](cli.md#application-commands)
 
 ## Embed the SQL
 

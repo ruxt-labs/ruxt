@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::ops::Bound::{Excluded, Unbounded};
-use std::path::Path;
+use std::path::{Path, absolute};
 use std::time::Duration;
 
 pub use sqlx::SqlitePool;
@@ -32,12 +32,26 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// `sqlite::memory:`. A writable file is created by default. Explicit `mode=rw`
 /// and `mode=ro` URLs require an existing file.
 ///
-/// Writable file databases use WAL. Each connection enforces foreign keys and
-/// waits up to five seconds for conflicting locks. In-memory databases use one
-/// connection without idle or lifetime expiration so their data stays alive.
-/// With Tokio, a busy error during writable file initialization is retried
-/// within the same five-second window.
+/// Ordinary relative filenames are resolved once when the pool opens. Ruxt
+/// requests WAL for writable files and enables foreign keys for each connection.
+/// SQLite's busy handler uses a five-second timeout. With Tokio, busy errors
+/// during writable file initialization are retried within that window. SQLx can
+/// wait longer for shared-cache locks.
+///
+/// In-memory databases use one connection without idle or lifetime expiration.
 pub async fn connect(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
+    open_pool(database_url, true).await
+}
+
+/// Open a SQLite pool with the same defaults as [`connect`] and require file
+/// databases to exist. An outer SQLx `mode=rwc` is treated as `mode=rw`.
+/// Use `mode=rw` in a native `file:` URI where file creation is disabled.
+/// Memory and unnamed temporary databases are still opened normally.
+pub async fn connect_existing(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
+    open_pool(database_url, false).await
+}
+
+async fn open_pool(database_url: &str, create_files: bool) -> Result<SqlitePool, sqlx::Error> {
     let url = database_url.strip_prefix("sqlite:").ok_or_else(|| {
         sqlx::Error::Configuration("expected a SQLite URL beginning with 'sqlite:'".into())
     })?;
@@ -47,28 +61,49 @@ pub async fn connect(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
         .busy_timeout(BUSY_TIMEOUT);
 
     let url = url.trim_prefix("//");
-    let (filename, parameters) = url.split_once('?').unwrap_or((url, ""));
-    let mut ephemeral = filename == ":memory:"
-        || options.get_filename().as_os_str().is_empty()
-        || options.get_filename() == Path::new(":memory:")
-        || options.get_filename() == Path::new("file::memory:");
-    let mut read_only = false;
+    let (url_filename, parameters) = url.split_once('?').unwrap_or((url, ""));
+    let filename = options.get_filename();
+    let mut mode = OpenMode {
+        ephemeral: url_filename == ":memory:"
+            || filename.as_os_str().is_empty()
+            || filename == Path::new(":memory:"),
+        ..OpenMode::default()
+    };
     let mut explicit_mode = false;
-    let mut immutable = false;
+    let mut explicit_vfs = false;
     for (name, value) in form_urlencoded::parse(parameters.as_bytes()) {
         match (name.as_ref(), value.as_ref()) {
             ("mode", value) => {
                 explicit_mode = true;
-                ephemeral |= value == "memory";
-                read_only |= value == "ro";
+                mode.ephemeral |= value == "memory";
+                mode.read_only |= value == "ro";
             }
-            ("immutable", value) => immutable = matches!(value, "true" | "1"),
+            ("immutable", value) => mode.immutable = matches!(value, "true" | "1"),
+            ("vfs", _) => explicit_vfs = true,
             _ => {}
         }
     }
 
+    let default_create = !explicit_mode && !mode.read_only && !mode.immutable;
+    // SQLx percent-encodes the filename when adding its own URI options.
+    // Otherwise SQLite interprets a decoded `file:` name as a native URI.
+    let native_uri = if mode.immutable || explicit_vfs {
+        None
+    } else {
+        filename
+            .to_str()
+            .and_then(|name| name.strip_prefix("file:"))
+    };
+    if let Some(uri) = native_uri {
+        mode.apply_native_uri(uri);
+    }
+
     let pool_options = SqlitePoolOptions::new();
-    if ephemeral {
+    if mode.ephemeral {
+        // SQLite validates native access flags before opening memory or temporary databases.
+        if default_create && mode.native_create {
+            options = options.create_if_missing(true);
+        }
         return pool_options
             .max_connections(1)
             .idle_timeout(None)
@@ -78,16 +113,82 @@ pub async fn connect(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
             .await;
     }
 
-    let pool_options = pool_options.max_connections(5);
-    if read_only || immutable {
-        return pool_options.connect_with(options).await;
+    if native_uri.is_none() && !filename.is_absolute() {
+        let filename = absolute(filename)?;
+        options = options.filename(filename);
     }
-    options = options.journal_mode(SqliteJournalMode::Wal);
-    if !explicit_mode {
+    if !create_files {
+        if mode.native_create {
+            return Err(sqlx::Error::Configuration(
+                "use mode=rw in a native SQLite file URI when opening an existing database".into(),
+            ));
+        }
+        options = options.create_if_missing(false);
+    } else if default_create {
         options = options.create_if_missing(true);
     }
 
+    let pool_options = pool_options.max_connections(5);
+    if mode.read_only || mode.immutable {
+        return pool_options.connect_with(options).await;
+    }
+    options = options.journal_mode(SqliteJournalMode::Wal);
+
     connect_writable_file(pool_options, options).await
+}
+
+#[derive(Default)]
+struct OpenMode {
+    ephemeral: bool,
+    read_only: bool,
+    immutable: bool,
+    native_create: bool,
+}
+
+impl OpenMode {
+    fn apply_native_uri(&mut self, uri: &str) {
+        let uri = uri.split_once('#').map_or(uri, |(uri, _)| uri);
+        let (filename, parameters) = uri.split_once('?').unwrap_or((uri, ""));
+        let mut immutable = None;
+        for (name, value) in form_urlencoded::parse(parameters.as_bytes()) {
+            let name = uri_component(&name);
+            let value = uri_component(&value);
+            match name {
+                "mode" => {
+                    self.ephemeral = value == "memory";
+                    self.read_only = value == "ro";
+                    self.native_create |= value == "rwc";
+                }
+                "immutable" if immutable.is_none() => immutable = Some(uri_boolean(value)),
+                _ => {}
+            }
+        }
+        let filename = percent_encoding::percent_decode_str(filename).decode_utf8_lossy();
+        self.ephemeral |= matches!(uri_component(&filename), "" | ":memory:");
+        self.immutable = immutable.unwrap_or(false);
+    }
+}
+
+fn uri_component(value: &str) -> &str {
+    value.split_once('\0').map_or(value, |(prefix, _)| prefix)
+}
+
+fn uri_boolean(value: &str) -> bool {
+    if ["true", "yes", "on"]
+        .iter()
+        .any(|truth| value.eq_ignore_ascii_case(truth))
+    {
+        return true;
+    }
+    let (value, radix) = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+        .map_or((value, 10), |hex| (hex, 16));
+    let digits = value
+        .split(|c: char| !c.is_digit(radix))
+        .next()
+        .unwrap_or_default();
+    i32::from_str_radix(digits, radix).is_ok_and(|number| number != 0)
 }
 
 async fn connect_writable_file(

@@ -32,7 +32,10 @@ enum Command {
     /// Apply pending database migrations.
     Migrate,
     /// Revert migrations newer than the given version. 0 reverts all migrations.
-    Rollback { version: i64 },
+    Rollback {
+        #[arg(allow_negative_numbers = true, value_parser = clap::value_parser!(i64).range(0..))]
+        version: i64,
+    },
     /// Export the OpenAPI contract without starting the server.
     Openapi {
         /// Write to this file instead of stdout.
@@ -81,7 +84,10 @@ async fn main() -> anyhow::Result<()> {
             tracing::info!("database is up to date");
         }
         Command::Rollback { version } => {
-            ruxt_db::rollback(&connect().await?, &MIGRATOR, version).await?;
+            let database = ruxt_db::connect_existing(&args.database_url)
+                .await
+                .context("opening existing SQLite database")?;
+            ruxt_db::rollback(&database, &MIGRATOR, version).await?;
             tracing::info!(version, "database rolled back");
         }
         Command::Openapi { output } => {

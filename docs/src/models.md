@@ -19,6 +19,8 @@ Send `Content-Type: application/json`. Ruxt also accepts `application/*+json` me
 
 Use `#[schemars(length(min = 1, max = 120))]` to limit string length and `#[schemars(range(min = 1, max = 100))]` to limit numeric values. `#[serde(deny_unknown_fields)]` restricts the object to its declared fields. The [`/preview` example](tutorials/first-api.md) enforces these rules at request time and describes them in OpenAPI.
 
+Use `#[schemars(rename = "...")]` to set a schema name for a nested model. Serde controls the JSON field names. Ruxt resolves the named schema when it validates nested values and generates the OpenAPI contract.
+
 ## Path and query parameters
 
 For named path segments, use a struct with matching field names, such as `id` for `{id}`. Ruxt uses Axum to parse path parameters and scalar queries, with form decoding for query collections. Ruxt validates the serialized Rust values after Serde supplies defaults. Give constrained fields the same names and representations in both Serde directions. Ruxt returns `400` if it cannot validate a supplied constrained parameter in the serialized struct. See `ProductPath` and `QuoteQuery` in the [catalog example](routes.md#module-state).
