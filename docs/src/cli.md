@@ -36,7 +36,7 @@ Run these commands from the generated application directory.
 | --- | --- |
 | `cargo run --locked -- serve` | Applies pending migrations and starts the HTTP server. `serve` is the default command. |
 | `cargo run --locked -- migrate` | Applies pending migrations and exits. |
-| `cargo run --locked -- rollback <version>` | Rolls back applied migrations above the specified version. `0` rolls back all applied migrations. |
+| `cargo run --locked -- rollback <version>` | Rolls back applied migrations above the specified version. The version must be nonnegative and a file database must already exist. `0` rolls back all applied migrations. |
 | `cargo run --locked -- openapi` | Writes OpenAPI JSON to stdout. Use `--output <file>` or `-o <file>` to write to a file. |
 
 Set the server address with `--bind` or `BIND_ADDR`. The default is `127.0.0.1:3000`. Only `serve` uses this setting. Set the database URL with `--database-url` or `DATABASE_URL`. The default is `sqlite://ruxt.db`. A CLI option takes precedence over its environment variable. `RUST_LOG` sets the log filter. Logs go to stderr.

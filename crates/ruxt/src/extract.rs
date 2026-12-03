@@ -365,7 +365,8 @@ fn validate<T: JsonSchema + 'static>(
             } else {
                 settings.for_serialize()
             };
-            let schema = settings.into_generator().into_root_schema_for::<T>();
+            let mut schema = settings.into_generator().into_root_schema_for::<T>();
+            response_schema::escape_validation_references(&mut schema);
             let validator = jsonschema::options()
                 .offline()
                 .should_validate_formats(true)

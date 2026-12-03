@@ -10,6 +10,6 @@ The [notes application tutorial](tutorials/notes.md) takes you from starting the
 | `ruxt-db` | SQLite connections and SQL migrations through SQLx. | [ruxt-db API](api/ruxt_db/index.html) |
 | `ruxt-cli` | The `ruxt` command for creating projects and paired SQL migrations. | [CLI commands](cli.md) |
 
-This guide covers Ruxt 0.1.1. The minimum compiler version is Rust 1.100.0. The repository and newly generated projects select 1.100.1 by default. Applications use the libraries from a checkout of the release branch. [Installation and dependencies](install.md)
+This guide covers Ruxt 0.1.2. The minimum compiler version is Rust 1.100.0. The repository and newly generated projects select 1.100.1 by default. Applications use the libraries from a checkout of `release/0.1.2`. [Installation and dependencies](install.md)
 
 Ruxt supports SQLite for persistence. The application defines its data access models, authentication, authorization, admin interface, and background jobs. [Deployment](deploy.md)

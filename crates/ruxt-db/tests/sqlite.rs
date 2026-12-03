@@ -1,8 +1,12 @@
+use std::env;
 use std::error::Error;
 use std::fs;
+use std::path::Path;
+use std::process::Command;
 use std::sync::Arc;
 
-use ruxt_db::{MigrateError, Migrator, SqlitePool, connect, migrate, rollback};
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use ruxt_db::{MigrateError, Migrator, SqlitePool, connect, connect_existing, migrate, rollback};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use tokio::{sync::Barrier, task::JoinSet};
 
@@ -15,6 +19,15 @@ async fn table_exists(pool: &SqlitePool, name: &str) -> Result<bool, sqlx::Error
     .bind(name)
     .fetch_one(pool)
     .await
+}
+
+fn native_file_url(file: &Path, parameters: &str) -> String {
+    let path = file.to_str().unwrap().replace('\\', "/");
+    let uri = format!(
+        "file:{}?{parameters}",
+        utf8_percent_encode(&path, NON_ALPHANUMERIC)
+    );
+    format!("sqlite://{}", utf8_percent_encode(&uri, NON_ALPHANUMERIC))
 }
 
 #[tokio::test]
@@ -68,6 +81,56 @@ async fn file_database_persists_across_pools_and_enforces_foreign_keys()
             .unwrap()
             .is_foreign_key_violation()
     );
+    pool.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn relative_file_pool_stays_in_its_start_directory() -> Result<(), Box<dyn Error>> {
+    const NEXT_DIRECTORY: &str = "RUXT_DB_TEST_NEXT_DIRECTORY";
+    let Some(next_directory) = env::var_os(NEXT_DIRECTORY) else {
+        // The working directory is process-wide. Only this test's child may change it.
+        let directory = tempfile::tempdir()?;
+        let start = directory.path().join("start directory");
+        let next = directory.path().join("later directory");
+        fs::create_dir(&start)?;
+        fs::create_dir(&next)?;
+        let output = Command::new(env::current_exe()?)
+            .args([
+                "--exact",
+                "relative_file_pool_stays_in_its_start_directory",
+                "--nocapture",
+            ])
+            .env(NEXT_DIRECTORY, &next)
+            .current_dir(&start)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(start.join("app.sqlite").is_file());
+        assert!(!next.join("app.sqlite").exists());
+        return Ok(());
+    };
+
+    let pool = connect("sqlite://app.sqlite").await?;
+    let mut first = pool.acquire().await?;
+    sqlx::raw_sql("CREATE TABLE note (body TEXT); INSERT INTO note VALUES ('original');")
+        .execute(&mut *first)
+        .await?;
+    assert_eq!(pool.size(), 1);
+
+    env::set_current_dir(next_directory)?;
+    let mut second = pool.acquire().await?;
+    let body: String = sqlx::query_scalar("SELECT body FROM note")
+        .fetch_one(&mut *second)
+        .await?;
+    assert_eq!(body, "original");
+    assert_eq!(pool.size(), 2);
+    drop(first);
+    drop(second);
     pool.close().await;
     Ok(())
 }
@@ -134,19 +197,94 @@ async fn connect_preserves_explicit_file_modes() -> Result<(), Box<dyn Error>> {
         .await?;
     legacy.close().await;
 
-    let read_only = connect(&format!("{url}?mode=ro")).await?;
-    let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
-        .fetch_one(&read_only)
+    for read_only_url in [
+        format!("{url}?mode=ro"),
+        native_file_url(&file, "mode=ro"),
+        native_file_url(&file, "immutable=On"),
+    ] {
+        let read_only = connect(&read_only_url).await?;
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&read_only)
+            .await?;
+        assert_eq!(mode, "delete");
+        assert!(table_exists(&read_only, "notes").await?);
+        assert!(
+            sqlx::query("INSERT INTO notes VALUES (1)")
+                .execute(&read_only)
+                .await
+                .is_err()
+        );
+        read_only.close().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn connect_existing_preserves_file_and_memory_modes() -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let file = directory.path().join("existing.sqlite");
+    let url = format!("sqlite://{}", file.display());
+    let explicit_create = format!("{url}?mode=rwc");
+    for missing in [&url, &explicit_create] {
+        assert!(connect_existing(missing).await.is_err());
+        assert!(!file.exists());
+    }
+
+    let native_create = native_file_url(&file, "mode=rwc");
+    let native_file_after_memory = native_file_url(&file, "mode=memory&mode=rwc");
+    for missing in [&native_create, &native_file_after_memory] {
+        assert!(matches!(
+            connect_existing(missing).await,
+            Err(sqlx::Error::Configuration(_))
+        ));
+        assert!(!file.exists());
+    }
+
+    let initial = connect(&native_create).await?;
+    sqlx::query("CREATE TABLE note (id INTEGER)")
+        .execute(&initial)
         .await?;
-    assert_eq!(mode, "delete");
-    assert!(table_exists(&read_only, "notes").await?);
-    assert!(
-        sqlx::query("INSERT INTO notes VALUES (1)")
-            .execute(&read_only)
-            .await
-            .is_err()
-    );
-    read_only.close().await;
+    initial.close().await;
+
+    assert!(matches!(
+        connect_existing(&native_create).await,
+        Err(sqlx::Error::Configuration(_))
+    ));
+    for existing in [explicit_create, native_file_url(&file, "mode=rw")] {
+        let pool = connect_existing(&existing).await?;
+        assert!(table_exists(&pool, "note").await?);
+        sqlx::query("INSERT INTO note VALUES (1)")
+            .execute(&pool)
+            .await?;
+        pool.close().await;
+    }
+
+    for memory_url in [
+        "sqlite::memory:",
+        "sqlite://file::memory:%3Fmode=rwc",
+        "sqlite://file:%3Fmode=rwc",
+        "sqlite://file:%253Amemory%253A%3Fcache=private%23fragment",
+        "sqlite://file:private-ruxt-memory%3Fmode=%256demory%26cache=private",
+    ] {
+        let memory = connect_existing(memory_url).await?;
+        assert_eq!(memory.options().get_max_connections(), 1);
+        assert_eq!(memory.options().get_idle_timeout(), None);
+        assert_eq!(memory.options().get_max_lifetime(), None);
+        let filename: String =
+            sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name = 'main'")
+                .fetch_one(&memory)
+                .await?;
+        assert!(filename.is_empty());
+        sqlx::query("CREATE TABLE memory_note (id INTEGER)")
+            .execute(&memory)
+            .await?;
+
+        let isolated = connect(memory_url).await?;
+        assert_eq!(isolated.options().get_max_connections(), 1);
+        assert!(!table_exists(&isolated, "memory_note").await?);
+        isolated.close().await;
+        memory.close().await;
+    }
     Ok(())
 }
 

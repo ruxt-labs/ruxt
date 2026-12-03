@@ -12,6 +12,8 @@ Functions such as `get_with` and `post_with` accept a handler and a callback tha
 
 Ruxt adds request body or parameter schemas for supported inputs. `Json<T>`, `Created<T>`, and `NoContent` describe responses with statuses 200, 201, and 204. Extractors also document their errors. A returned `ApiError` supplies the Problem Details schema, and `response::<404, ApiError>()` documents the specific status for clients. The handler sets the actual response status at runtime.
 
+When you describe an outbound callback with Aide's `callback` operation transform, you can document its body with `input::<Json<T>>()` and its fallback error with `default_response::<ApiError>()`. The callback uses the document's shared schema components.
+
 ## Export the document without starting the server
 
 Run this command from the generated application directory.

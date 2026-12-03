@@ -33,7 +33,7 @@ cargo run -- migrate
 cargo run -- rollback 1
 ```
 
-Fill in both SQL files before applying the migration. Rollback keeps the specified version and undoes newer ones. `rollback 0` reverts every migration, including the one that creates the notes table. The next `serve` applies all pending migrations again. Keep the path to your local Ruxt checkout in `Cargo.toml` up to date if you move the framework source.
+Fill in both SQL files before applying the migration. Rollback keeps the specified version and undoes newer ones. `rollback 0` reverts every migration, including the one that creates the notes table. A file database must already exist for rollback. The next `serve` applies all pending migrations again. Keep the path to your local Ruxt checkout in `Cargo.toml` up to date if you move the framework source.
 
 Keep applied migrations unchanged. SQLx checks their checksums, and `.gitattributes` keeps SQL line endings consistent across platforms.
 

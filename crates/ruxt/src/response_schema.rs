@@ -1,13 +1,14 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    fmt::Write as _,
     mem::{DropGuard, replace},
 };
 
 use aide::{
     generate::GenContext,
     openapi::{
-        Components, MediaType, OpenApi, Operation, Parameter, ParameterSchemaOrContent,
-        ReferenceOr, Response, SchemaObject,
+        Callback, Components, MediaType, OpenApi, Operation, Parameter, ParameterSchemaOrContent,
+        PathItem, ReferenceOr, Response, SchemaObject,
     },
 };
 use schemars::{
@@ -22,6 +23,7 @@ const DEFINITIONS_PATH: &str = "#/$defs";
 const INPUT_DEFINITIONS: &str = "x-ruxt-input-definitions";
 const OUTPUT_DEFINITIONS: &str = "x-ruxt-output-definitions";
 const COMPONENTS_PATH: &str = "#/components/schemas";
+const VALIDATION_DEFINITIONS_PATH: &str = "#/definitions";
 
 type ComponentNames = HashMap<String, String>;
 
@@ -185,10 +187,56 @@ pub(crate) fn finalize(document: &mut OpenApi) {
         bundles: HashMap::new(),
     };
 
-    let mut operations: Vec<_> = document
-        .paths
-        .iter_mut()
-        .flat_map(|paths| paths.paths.values_mut())
+    let mut operations: Vec<_> = path_operations(
+        document
+            .paths
+            .iter_mut()
+            .flat_map(|paths| paths.paths.values_mut()),
+    )
+    .collect();
+    for operation in &mut operations {
+        registry.finalize_input(operation);
+    }
+    for operation in &mut operations {
+        registry.finalize_operation_responses(operation);
+    }
+
+    let mut shared_responses = std::mem::take(&mut registry.components.responses);
+    for response in shared_responses
+        .values_mut()
+        .filter_map(ReferenceOr::as_item_mut)
+    {
+        registry.finalize_response(response);
+    }
+    registry.components.responses = shared_responses;
+
+    // Keep component allocation for the original paths and shared responses
+    // ahead of schemas that are only reachable through nested operations.
+    for operation in operations {
+        registry.finalize_callbacks(operation.callbacks.values_mut());
+    }
+    registry.finalize_path_items(document.webhooks.values_mut());
+
+    let mut shared_paths = std::mem::take(&mut registry.components.path_items);
+    registry.finalize_path_items(shared_paths.values_mut());
+    registry.components.path_items = shared_paths;
+
+    let mut shared_callbacks = std::mem::take(&mut registry.components.callbacks);
+    registry.finalize_callbacks(shared_callbacks.values_mut());
+    registry.components.callbacks = shared_callbacks;
+
+    // Schemars applies Aide's Draft 7 transforms to stored definitions. The
+    // OpenAPI 3.1 document uses the 2020-12 spelling for tuple items.
+    for schema in registry.components.schemas.values_mut() {
+        RecursiveTransform(restore_tuple_keywords).transform(&mut schema.json_schema);
+    }
+}
+
+fn path_operations<'a>(
+    paths: impl IntoIterator<Item = &'a mut ReferenceOr<PathItem>>,
+) -> impl Iterator<Item = &'a mut Operation> {
+    paths
+        .into_iter()
         .filter_map(ReferenceOr::as_item_mut)
         .flat_map(|path| {
             [
@@ -204,39 +252,6 @@ pub(crate) fn finalize(document: &mut OpenApi) {
             .into_iter()
             .flatten()
         })
-        .collect();
-    for operation in &mut operations {
-        registry.finalize_input(operation);
-    }
-    for operation in operations {
-        let Some(responses) = operation.responses.as_mut() else {
-            continue;
-        };
-        for response in responses
-            .default
-            .iter_mut()
-            .chain(responses.responses.values_mut())
-        {
-            if let Some(response) = response.as_item_mut() {
-                registry.finalize_response(response);
-            }
-        }
-    }
-
-    let mut shared_responses = std::mem::take(&mut registry.components.responses);
-    for response in shared_responses
-        .values_mut()
-        .filter_map(|response| response.as_item_mut())
-    {
-        registry.finalize_response(response);
-    }
-    registry.components.responses = shared_responses;
-
-    // Schemars applies Aide's Draft 7 transforms to stored definitions. The
-    // OpenAPI 3.1 document uses the 2020-12 spelling for tuple items.
-    for schema in registry.components.schemas.values_mut() {
-        RecursiveTransform(restore_tuple_keywords).transform(&mut schema.json_schema);
-    }
 }
 
 struct SchemaRegistry<'a> {
@@ -247,6 +262,26 @@ struct SchemaRegistry<'a> {
 }
 
 impl SchemaRegistry<'_> {
+    fn finalize_path_items<'a>(
+        &mut self,
+        paths: impl IntoIterator<Item = &'a mut ReferenceOr<PathItem>>,
+    ) {
+        for operation in path_operations(paths) {
+            self.finalize_input(operation);
+            self.finalize_operation_responses(operation);
+            self.finalize_callbacks(operation.callbacks.values_mut());
+        }
+    }
+
+    fn finalize_callbacks<'a>(
+        &mut self,
+        callbacks: impl IntoIterator<Item = &'a mut ReferenceOr<Callback>>,
+    ) {
+        for callback in callbacks.into_iter().filter_map(ReferenceOr::as_item_mut) {
+            self.finalize_path_items(callback.values_mut());
+        }
+    }
+
     fn finalize_input(&mut self, operation: &mut Operation) {
         let Some(Value::Array(bundles)) = operation.extensions.shift_remove(INPUT_DEFINITIONS)
         else {
@@ -270,6 +305,20 @@ impl SchemaRegistry<'_> {
             let mut rebase = |schema: &mut Schema| rebase_references(schema, &prefix, names);
             request_schemas(operation).for_each(&mut rebase);
             visit_parameter_schemas(&mut operation.parameters, rebase);
+        }
+    }
+
+    fn finalize_operation_responses(&mut self, operation: &mut Operation) {
+        let Some(responses) = operation.responses.as_mut() else {
+            return;
+        };
+        for response in responses
+            .default
+            .iter_mut()
+            .chain(responses.responses.values_mut())
+            .filter_map(ReferenceOr::as_item_mut)
+        {
+            self.finalize_response(response);
         }
     }
 
@@ -416,6 +465,43 @@ fn rebase_references(schema: &mut Schema, prefix: &str, names: &ComponentNames) 
     });
 }
 
+pub(crate) fn escape_validation_references(schema: &mut Schema) {
+    let Some(definitions) = schema.get("definitions").and_then(Value::as_object) else {
+        return;
+    };
+    // Schemars 0.9 emits raw names in generated references. Escape each
+    // definition name as a single JSON Pointer token in a URI fragment.
+    let refs: HashMap<_, _> = definitions
+        .keys()
+        .filter(|name| !name.bytes().all(reference_byte_is_unreserved))
+        .map(|name| (name.clone(), escaped_validation_reference(name)))
+        .collect();
+    if !refs.is_empty() {
+        rewrite_references(schema, |reference| {
+            reference_name(reference, VALIDATION_DEFINITIONS_PATH)
+                .and_then(|name| refs.get(name))
+                .cloned()
+        });
+    }
+}
+
+fn reference_byte_is_unreserved(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_')
+}
+
+fn escaped_validation_reference(name: &str) -> String {
+    let mut reference = format!("{VALIDATION_DEFINITIONS_PATH}/");
+    for byte in name.bytes() {
+        match byte {
+            b'~' => reference.push_str("~0"),
+            b'/' => reference.push_str("~1"),
+            byte if reference_byte_is_unreserved(byte) => reference.push(char::from(byte)),
+            byte => write!(reference, "%{byte:02X}").expect("write to string"),
+        }
+    }
+    reference
+}
+
 fn restore_tuple_keywords(schema: &mut Schema) {
     if schema.get("items").is_some_and(Value::is_array)
         && let Some(prefix_items) = schema.remove("items")
@@ -449,5 +535,108 @@ fn schema_object(json_schema: Schema) -> SchemaObject {
         json_schema,
         example: None,
         external_docs: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use aide::transform::TransformCallback;
+    use schemars::json_schema;
+
+    use super::*;
+    use crate::{ApiError, Json, Problem};
+
+    #[test]
+    fn validation_reference_rewrite_targets_known_local_definition_names() {
+        let mut schema = json_schema!({
+            "definitions": {
+                "note/item~version": {"type": "integer"},
+                "local": {"properties": {"name": {"type": "string"}}}
+            },
+            "properties": {
+                "generated": {"$ref": "#/definitions/note/item~version"},
+                "escaped": {"$ref": "#/definitions/note~1item~0version"},
+                "custom": {"$ref": "#/definitions/local/properties/name"},
+                "external": {"$ref": "problem.json#/definitions/note/item~version"}
+            }
+        });
+        escape_validation_references(&mut schema);
+        let properties = &schema.as_value()["properties"];
+        assert_eq!(
+            properties["generated"]["$ref"],
+            "#/definitions/note~1item~0version"
+        );
+        assert_eq!(
+            properties["escaped"]["$ref"],
+            properties["generated"]["$ref"]
+        );
+        assert_eq!(
+            properties["custom"]["$ref"],
+            "#/definitions/local/properties/name"
+        );
+        assert_eq!(
+            properties["external"]["$ref"],
+            "problem.json#/definitions/note/item~version"
+        );
+    }
+
+    #[test]
+    fn webhooks_and_reusable_operations_finalize_schemas_and_preserve_references() {
+        let mut path = PathItem::default();
+        let _ = TransformCallback::new(&mut path).post(|operation| {
+            operation
+                .input::<Json<Problem>>()
+                .default_response::<ApiError>()
+        });
+        let path = ReferenceOr::Item(path);
+        const EXTERNAL: &str = "events.json#/webhooks/event";
+        let mut document = OpenApi {
+            components: Some(Components::default()),
+            ..OpenApi::default()
+        };
+        document.webhooks.insert("event".into(), path.clone());
+        document
+            .webhooks
+            .insert("external".into(), ReferenceOr::ref_(EXTERNAL));
+        let components = document.components.as_mut().unwrap();
+        components.path_items.insert("event".into(), path.clone());
+        components.callbacks.insert(
+            "event".into(),
+            ReferenceOr::Item(
+                [("{$request.body#/url}".into(), path)]
+                    .into_iter()
+                    .collect(),
+            ),
+        );
+        components
+            .callbacks
+            .insert("external".into(), ReferenceOr::ref_(EXTERNAL));
+
+        finalize(&mut document);
+        let document = serde_json::to_value(document).unwrap();
+        for operation in [
+            &document["webhooks"]["event"]["post"],
+            &document["components"]["pathItems"]["event"]["post"],
+            &document["components"]["callbacks"]["event"]["{$request.body#/url}"]["post"],
+        ] {
+            let input = &operation["requestBody"]["content"]["application/json"]["schema"];
+            let output =
+                &operation["responses"]["default"]["content"]["application/problem+json"]["schema"];
+            for schema in [input, output] {
+                let reference = schema["$ref"].as_str().unwrap();
+                let resolved = document
+                    .pointer(reference.strip_prefix('#').unwrap())
+                    .unwrap();
+                assert_eq!(resolved["properties"]["status"]["type"], "integer");
+            }
+        }
+        assert_eq!(document["webhooks"]["external"]["$ref"], EXTERNAL);
+        assert_eq!(
+            document["components"]["callbacks"]["external"]["$ref"],
+            EXTERNAL
+        );
+        let serialized = document.to_string();
+        assert!(!serialized.contains(INPUT_DEFINITIONS));
+        assert!(!serialized.contains(OUTPUT_DEFINITIONS));
     }
 }
