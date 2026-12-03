@@ -47,6 +47,19 @@ jobs:
           rustc --version
           test "$(rustc --version | cut -d ' ' -f 2)" = "$RUSTUP_TOOLCHAIN"
 
+      - name: Verify release tag matches package versions
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          cargo metadata --locked --no-deps --format-version 1 | python -c '
+          import json, os, sys
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          versions = {package["name"]: package["version"] for package in json.load(sys.stdin)["packages"]}
+          if any(f"v{version}" != tag for version in versions.values()):
+              raise SystemExit(f"{tag} does not match workspace package versions {versions}")
+          print(f"{tag} matches workspace package versions {versions}")
+          '
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 

@@ -21,7 +21,11 @@ Use `#[schemars(length(min = 1, max = 120))]` to limit string length and `#[sche
 
 ## Path and query parameters
 
-For named path segments, use a struct with matching field names, such as `id` for `{id}`. Axum first parses the parameters into a Rust type. Ruxt then validates its serialized representation. Serde has already filled in defaults by that point. Give constrained fields the same names and representations in both Serde directions. Ruxt returns `400` if it cannot validate a supplied constrained parameter in the serialized struct. See `ProductPath` and `QuoteQuery` in the [catalog example](routes.md#module-state).
+For named path segments, use a struct with matching field names, such as `id` for `{id}`. Ruxt uses Axum to parse path parameters and scalar queries, with form decoding for query collections. Ruxt validates the serialized Rust values after Serde supplies defaults. Give constrained fields the same names and representations in both Serde directions. Ruxt returns `400` if it cannot validate a supplied constrained parameter in the serialized struct. See `ProductPath` and `QuoteQuery` in the [catalog example](routes.md#module-state).
+
+OpenAPI derives its path parameter list from the route placeholders. Each capture is required. A field filled by a Serde default can also appear in the Rust struct.
+
+For a query collection, send one value with `?id=1` or repeat the parameter name with `?id=1&id=2`. Use `#[serde(default)]` on `Vec<T>` to default an omitted list to empty, or use `Option<Vec<T>>` to represent omission separately. Serialize the collection under its incoming query name so Ruxt can validate it. OpenAPI describes these arrays with `form` serialization.
 
 ## Responses
 

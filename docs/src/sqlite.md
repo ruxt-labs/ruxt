@@ -21,7 +21,7 @@ Call `ruxt_db::connect(url).await?` to open a pool.
 | `sqlite://ruxt.db?mode=rw` | Opens an existing file for reading and writing. |
 | `sqlite://ruxt.db?mode=ro` | Opens an existing file in read-only mode. |
 
-Ruxt enables WAL for a writable file-backed database. Each connection enforces foreign keys and can wait up to five seconds for a lock. A file-backed pool has up to five connections. Use a writable file for `serve` and migration commands.
+Ruxt enables WAL for a writable file-backed database. Each connection enforces foreign keys and can wait up to five seconds for a lock. On Tokio, Ruxt retries `SQLITE_BUSY` from writable file initialization within that five-second window. A file-backed pool has up to five connections. Use a writable file for `serve` and migration commands. [SQLite busy-handler behavior](https://www.sqlite.org/c3ref/busy_handler.html)
 
 ## Embed the SQL
 
@@ -43,8 +43,16 @@ The generated project includes this setup. Once you apply a migration, use a new
 
 ## Apply and roll back
 
-`ruxt_db::migrate(&pool, &MIGRATOR)` applies pending migrations. `ruxt_db::rollback(&pool, &MIGRATOR, version)` rolls back applied migrations above `version` in reverse order. Version `0` rolls back every applied migration. A positive rollback target must refer to an embedded and already applied migration.
+`ruxt_db::migrate(&pool, &MIGRATOR)` applies pending migrations. Each pending version must be newer than the latest applied migration. For example, if version `3` is already applied and you add version `2`, Ruxt returns `MigrateError::VersionTooOld(2, 3)` before running any scripts. Assign higher numbers to pending migrations before deploying them. Keep the filenames and SQL of applied migrations so existing databases retain their recorded versions and checksums.
+
+`ruxt_db::rollback(&pool, &MIGRATOR, version)` rolls back applied migrations above `version` in reverse order. Version `0` rolls back every applied migration. A positive rollback target must refer to an embedded and already applied migration.
 
 Ruxt checks migration history and checksums before rolling back. Each version being rolled back needs a `down` file. Each apply or rollback operation runs in a single SQLite transaction with a write lock. Leave transaction management to Ruxt and SQLx.
 
 Rollback runs the SQL you wrote. For example, `DROP TABLE` removes the table and its rows. For a deployed service, take a consistent backup before changing the schema. After a rollback, the next `serve` command reapplies pending migrations embedded in its binary. [Application commands](cli.md#application-commands) · [SQLite backups](https://www.sqlite.org/backup.html)
+
+## Foreign keys during schema changes
+
+SQLite ignores changes to `PRAGMA foreign_keys` inside a transaction. Ruxt starts its transaction before running each batch, so `PRAGMA foreign_keys = OFF` in a script leaves enforcement active. Dropping a referenced table can still cascade to dependent rows.
+
+Prefer native `ALTER TABLE` operations for changes they support, and test that both directions of the migration preserve dependent rows. Rebuilds that require switching foreign-key enforcement need a separate SQLite maintenance operation with the setting applied before the transaction. [SQLite foreign key enforcement](https://www.sqlite.org/foreignkeys.html#fk_enable) · [SQLite table rebuild procedure](https://www.sqlite.org/lang_altertable.html#otheralter)
